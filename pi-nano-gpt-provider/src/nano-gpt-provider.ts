@@ -1,4 +1,13 @@
-import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import { readFileSync } from "node:fs";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionContext,
+	ProviderModelConfig,
+} from "@earendil-works/pi-coding-agent";
 
 /**
  * nanoGPT custom provider for pi.
@@ -236,10 +245,499 @@ function withProviderMetadata(models: NanoGptModelConfig[]): PersistedModel[] {
 	}));
 }
 
+// ---------------------------------------------------------------------------
+// Routing config (per-model provider pins; sort/caching infrastructure)
+// ---------------------------------------------------------------------------
+
+/** Supported `provider.sort` values, normalized on load. */
+export const PROVIDER_SORT_VALUES = [
+	"speed",
+	"throughput",
+	"latency",
+	"price",
+	"auto",
+	"none",
+	"default",
+] as const;
+export type ProviderSort = (typeof PROVIDER_SORT_VALUES)[number];
+
+/** Supported prompt-cache routing modes. */
+export const CACHING_MODE_VALUES = ["off", "on", "sticky"] as const;
+export type CachingMode = (typeof CACHING_MODE_VALUES)[number];
+
+export interface ModelOverride {
+	provider?: string;
+	sort?: ProviderSort;
+	caching?: CachingMode;
+}
+
+/** Persisted overrides schema stored under Pi's agent directory. */
+export interface RoutingConfig {
+	sort?: ProviderSort;
+	caching?: CachingMode;
+	models?: Record<string, ModelOverride>;
+}
+
+export type RoutingSource = "model" | "config" | "env";
+
+export interface ResolvedSetting<T> {
+	value: T;
+	source: RoutingSource;
+}
+
+export interface EffectiveRouting {
+	modelId?: string;
+	pin?: ResolvedSetting<string>;
+	sort?: ResolvedSetting<ProviderSort>;
+	caching?: ResolvedSetting<CachingMode>;
+}
+
+export interface RequestRoutingOverrides {
+	provider?: { only: string[] } | { sort: ProviderSort };
+	caching?: true;
+	stickyProvider?: true;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Normalize a `provider.sort` value; unknown values are ignored. */
+export function normalizeProviderSort(value: unknown): ProviderSort | undefined {
+	if (typeof value !== "string") return undefined;
+	const normalized = value.trim().toLowerCase();
+	return (PROVIDER_SORT_VALUES as readonly string[]).includes(normalized)
+		? (normalized as ProviderSort)
+		: undefined;
+}
+
+/** Normalize a caching mode; boolean / "true" / "false" aliases map to on/off. */
+export function normalizeCachingMode(value: unknown): CachingMode | undefined {
+	if (typeof value === "boolean") return value ? "on" : "off";
+	if (typeof value !== "string") return undefined;
+	const normalized = value.trim().toLowerCase();
+	if (normalized === "true") return "on";
+	if (normalized === "false") return "off";
+	return (CACHING_MODE_VALUES as readonly string[]).includes(normalized)
+		? (normalized as CachingMode)
+		: undefined;
+}
+
+/** Validate and sanitize arbitrary parsed JSON into the config schema. */
+export function sanitizeConfig(value: unknown): RoutingConfig {
+	if (!isRecord(value)) return {};
+	const out: RoutingConfig = {};
+	const sort = normalizeProviderSort(value.sort);
+	if (sort !== undefined) out.sort = sort;
+	const caching = normalizeCachingMode(value.caching);
+	if (caching !== undefined) out.caching = caching;
+	if (isRecord(value.models)) {
+		const models: Record<string, ModelOverride> = {};
+		for (const [modelId, raw] of Object.entries(value.models)) {
+			if (modelId.trim() === "" || !isRecord(raw)) continue;
+			const entry: ModelOverride = {};
+			if (typeof raw.provider === "string" && raw.provider.trim() !== "") {
+				entry.provider = raw.provider.trim();
+			}
+			const entrySort = normalizeProviderSort(raw.sort);
+			if (entrySort !== undefined) entry.sort = entrySort;
+			const entryCaching = normalizeCachingMode(raw.caching);
+			if (entryCaching !== undefined) entry.caching = entryCaching;
+			if (Object.keys(entry).length > 0) models[modelId] = entry;
+		}
+		if (Object.keys(models).length > 0) out.models = models;
+	}
+	return out;
+}
+
+/** Config path; override with NANOGPT_PROVIDER_CONFIG (used by tests). */
+export function configFilePath(env: Record<string, string | undefined> = process.env): string {
+	const override = env.NANOGPT_PROVIDER_CONFIG?.trim();
+	if (override) return override;
+	const agentDir = env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+	return join(agentDir, "nano-gpt-provider", "config.json");
+}
+
+/** Load and sanitize the persisted config; missing/corrupt/unreadable -> {}. */
+export function loadConfig(file: string = configFilePath()): RoutingConfig {
+	try {
+		return sanitizeConfig(JSON.parse(readFileSync(file, "utf8")));
+	} catch {
+		return {};
+	}
+}
+
+let configWriteChain: Promise<void> = Promise.resolve();
+
+/** Await pending config writes (used by tests). */
+export async function flushConfigWrites(): Promise<void> {
+	await configWriteChain;
+}
+
+/**
+ * Persist config atomically (temp sibling + rename), serialized through a
+ * write chain. Absorbs every filesystem error and resolves false on failure.
+ */
+export function persistConfig(file: string, config: RoutingConfig): Promise<boolean> {
+	let written = false;
+	configWriteChain = configWriteChain.then(async () => {
+		const tmp = `${file}.tmp`;
+		try {
+			await mkdir(dirname(file), { recursive: true });
+			await writeFile(tmp, JSON.stringify(config, null, 2), "utf8");
+			await rename(tmp, file);
+			written = true;
+		} catch (err) {
+			written = false;
+			try {
+				await unlink(tmp);
+			} catch {
+				/* temp file may not exist */
+			}
+			console.warn(`[nano-gpt-provider] config persist failed: ${(err as Error).message}`);
+		}
+	});
+	return configWriteChain.then(() => written);
+}
+
+const SOURCE_LABELS: Record<RoutingSource, string> = {
+	model: "persisted config per-model",
+	config: "persisted config global",
+	env: "env default",
+};
+
+/** Resolve effective routing for a model: per-model > global config > env default. */
+export function resolveEffectiveRouting(
+	modelId: string | undefined,
+	config: RoutingConfig,
+	env: Record<string, string | undefined> = process.env,
+): EffectiveRouting {
+	const override = typeof modelId === "string" ? config.models?.[modelId] : undefined;
+	const routing: EffectiveRouting = { modelId };
+	if (override?.provider !== undefined) {
+		routing.pin = { value: override.provider, source: "model" };
+	}
+	if (override?.sort !== undefined) {
+		routing.sort = { value: override.sort, source: "model" };
+	} else if (config.sort !== undefined) {
+		routing.sort = { value: config.sort, source: "config" };
+	} else {
+		const envSort = normalizeProviderSort(env.NANOGPT_PROVIDER_SORT);
+		if (envSort !== undefined) routing.sort = { value: envSort, source: "env" };
+	}
+	if (override?.caching !== undefined) {
+		routing.caching = { value: override.caching, source: "model" };
+	} else if (config.caching !== undefined) {
+		routing.caching = { value: config.caching, source: "config" };
+	} else {
+		const envCaching = normalizeCachingMode(env.NANOGPT_PROVIDER_CACHING);
+		if (envCaching !== undefined) routing.caching = { value: envCaching, source: "env" };
+	}
+	return routing;
+}
+
+/**
+ * Wire fields for `before_provider_request`. Ticket #10 emits only a hard
+ * provider pin (`provider: { only: [id] }`); sort/caching emission lands in #11.
+ */
+export function requestRoutingOverrides(routing: EffectiveRouting): RequestRoutingOverrides {
+	if (routing.pin !== undefined) {
+		return { provider: { only: [routing.pin.value] } };
+	}
+	return {};
+}
+
+function formatResolved<T>(setting: ResolvedSetting<T> | undefined): string {
+	return setting ? `${setting.value} (${SOURCE_LABELS[setting.source]})` : "unset";
+}
+
+export interface ActiveModelRef {
+	provider?: string;
+	id?: string;
+}
+
+/** Human-readable routing status: active model, effective overrides, global defaults. */
+export function formatRoutingStatus(
+	active: ActiveModelRef | undefined,
+	config: RoutingConfig,
+	env: Record<string, string | undefined> = process.env,
+): string {
+	const lines: string[] = [];
+	const isNanoGpt = active?.provider === "nano-gpt" && typeof active.id === "string" && active.id.trim() !== "";
+	if (isNanoGpt) {
+		const routing = resolveEffectiveRouting(active.id, config, env);
+		lines.push(`nano-gpt routing for ${active.id}:`);
+		lines.push(
+			`  provider pin: ${routing.pin ? `${routing.pin.value} (${SOURCE_LABELS[routing.pin.source]})` : "unset"}`,
+		);
+		lines.push(`  sort: ${formatResolved(routing.sort)}`);
+		lines.push(`  caching: ${formatResolved(routing.caching)}`);
+	} else if (active?.provider !== undefined || active?.id !== undefined) {
+		lines.push(
+			`nano-gpt routing: active model ${active.provider ?? "unknown"}/${active.id ?? "unknown"} is not a nano-gpt model (per-model routing not applied)`,
+		);
+	} else {
+		lines.push("nano-gpt routing: no active model");
+	}
+	const envSort = normalizeProviderSort(env.NANOGPT_PROVIDER_SORT);
+	const envCaching = normalizeCachingMode(env.NANOGPT_PROVIDER_CACHING);
+	lines.push("global defaults:");
+	lines.push(
+		`  sort: ${
+			config.sort !== undefined
+				? `${config.sort} (persisted config)`
+				: envSort !== undefined
+					? `${envSort} (env default NANOGPT_PROVIDER_SORT)`
+					: "unset (default)"
+		}`,
+	);
+	lines.push(
+		`  caching: ${
+			config.caching !== undefined
+				? `${config.caching} (persisted config)`
+				: envCaching !== undefined
+					? `${envCaching} (env default NANOGPT_PROVIDER_CACHING)`
+					: "unset (default)"
+		}`,
+	);
+	return lines.join("\n");
+}
+
+export interface ArgumentCompletion {
+	value: string;
+	label: string;
+}
+
+const ROOT_SUBCOMMANDS = ["use", "status", "clear"] as const;
+
+/** Argument completions for `/nano-gpt` (extended with sort/caching in #11). */
+export function nanoGptArgumentCompletions(argumentPrefix: string): ArgumentCompletion[] | null {
+	const raw = String(argumentPrefix ?? "").trimStart();
+	const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(raw);
+	if (!match) {
+		return ROOT_SUBCOMMANDS.map((sub) => ({ value: sub, label: sub }));
+	}
+	const first = match[1].toLowerCase();
+	const hasRest = match[2] !== undefined;
+	const rest = (match[2] ?? "").trim().toLowerCase();
+	if (!hasRest) {
+		const matches = ROOT_SUBCOMMANDS.filter((sub) => sub.startsWith(first));
+		return matches.length > 0 ? matches.map((sub) => ({ value: sub, label: sub })) : null;
+	}
+	if (first === "clear") {
+		const matches = ["all"].filter((value) => value.startsWith(rest));
+		return matches.length > 0 ? matches.map((value) => ({ value: `clear ${value}`, label: `clear ${value}` })) : null;
+	}
+	return null;
+}
+
 export default function (pi: ExtensionAPI) {
 	// Last successfully discovered catalog. Re-published when a later refresh
 	// fails, so a transient error never empties the model list.
 	let lastKnown: NanoGptModelConfig[] = [];
+
+	let config: RoutingConfig = loadConfig();
+	let currentCtx: ExtensionContext | undefined;
+
+	async function commitConfig(next: RoutingConfig): Promise<boolean> {
+		const saved = await persistConfig(configFilePath(), next);
+		if (saved) config = next;
+		return saved;
+	}
+
+	function notify(
+		ctx: ExtensionCommandContext,
+		message: string,
+		type: "info" | "warning" | "error" = "info",
+	): void {
+		try {
+			ctx.ui.notify(message, type);
+		} catch {
+			/* absorb UI failures */
+		}
+	}
+
+	// Footer badge rendering lands in #12; keep the sync hook present and safe
+	// to call from commands and lifecycle events now.
+	function refreshBadge(): void {
+		if (!currentCtx?.hasUI) return;
+	}
+
+	function activeNanoGptModel(ctx: ExtensionCommandContext): { id: string } | undefined {
+		const model = ctx?.model;
+		if (!model || model.provider !== "nano-gpt") return undefined;
+		if (typeof model.id !== "string" || model.id.trim() === "") return undefined;
+		return { id: model.id };
+	}
+
+	async function handleUse(rest: string, ctx: ExtensionCommandContext): Promise<void> {
+		const modelId = activeNanoGptModel(ctx)?.id;
+		if (modelId === undefined) {
+			const provider = ctx?.model?.provider;
+			notify(
+				ctx,
+				provider === undefined
+					? "No active model — switch to a nano-gpt model before pinning a provider."
+					: `Active model provider is "${provider}", not nano-gpt — no provider pin saved.`,
+				"warning",
+			);
+			return;
+		}
+		const providerId = rest.trim();
+		if (providerId === "") {
+			notify(ctx, "Usage: /nano-gpt use <provider-id> (provider id must not be empty).", "warning");
+			return;
+		}
+		const existing = config.models?.[modelId] ?? {};
+		const next = sanitizeConfig({
+			...config,
+			models: { ...(config.models ?? {}), [modelId]: { ...existing, provider: providerId } },
+		});
+		const saved = await commitConfig(next);
+		if (!saved) {
+			notify(
+				ctx,
+				`Could not save provider pin "${providerId}" for ${modelId} — configuration file is unwritable.`,
+				"error",
+			);
+			return;
+		}
+		notify(
+			ctx,
+			`Pinned nano-gpt model ${modelId} to provider "${providerId}". Explicit provider selection bypasses NanoGPT subscription coverage and bills Pay-As-You-Go (PAYG) with NanoGPT's provider-selection markup (normally 5%).`,
+			"warning",
+		);
+		refreshBadge();
+	}
+
+	async function handleClear(rest: string, ctx: ExtensionCommandContext): Promise<void> {
+		const target = rest.trim().toLowerCase();
+		if (target === "all") {
+			const saved = await commitConfig({});
+			if (!saved) {
+				notify(
+					ctx,
+					"Could not save cleared routing config — configuration file is unwritable.",
+					"error",
+				);
+				return;
+			}
+			notify(ctx, "Cleared all persisted nano-gpt routing overrides.", "info");
+			refreshBadge();
+			return;
+		}
+		if (target !== "") {
+			notify(ctx, `Unknown /nano-gpt clear target "${rest.trim()}" — use clear or clear all.`, "warning");
+			return;
+		}
+		const modelId = activeNanoGptModel(ctx)?.id;
+		if (modelId === undefined) {
+			notify(ctx, "Clear requires an active nano-gpt model — switch to one before clearing its overrides.", "warning");
+			return;
+		}
+		const hadOverrides = config.models?.[modelId] !== undefined;
+		const models = { ...(config.models ?? {}) };
+		delete models[modelId];
+		const next = sanitizeConfig({ ...config, models });
+		const saved = await commitConfig(next);
+		if (!saved) {
+			notify(
+				ctx,
+				`Could not save cleared overrides for ${modelId} — configuration file is unwritable.`,
+				"error",
+			);
+			return;
+		}
+		notify(
+			ctx,
+			hadOverrides
+				? `Cleared routing overrides for nano-gpt model ${modelId}.`
+				: `No routing overrides to clear for nano-gpt model ${modelId}.`,
+			"info",
+		);
+		refreshBadge();
+	}
+
+	async function handleStatus(rest: string, ctx: ExtensionCommandContext): Promise<void> {
+		if (rest.trim() !== "") {
+			notify(ctx, "Usage: /nano-gpt status (takes no arguments).", "warning");
+			return;
+		}
+		const model = ctx?.model;
+		const text = formatRoutingStatus(
+			model ? { provider: model.provider, id: model.id } : undefined,
+			config,
+			process.env,
+		);
+		notify(ctx, text, "info");
+	}
+
+	pi.registerCommand("nano-gpt", {
+		description:
+			"Inspect and control nano-gpt routing: /nano-gpt use <provider-id> | status | clear | clear all",
+		getArgumentCompletions: (argumentPrefix: string) => nanoGptArgumentCompletions(argumentPrefix),
+		handler: async (rawArgs, ctx) => {
+			currentCtx = ctx;
+			const raw = String(rawArgs ?? "").trim();
+			if (raw === "") {
+				notify(ctx, "nano-gpt routing: /nano-gpt use <provider-id> | status | clear | clear all", "info");
+				return;
+			}
+			const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(raw);
+			const sub = (match?.[1] ?? "").toLowerCase();
+			const rest = (match?.[2] ?? "").trim();
+			switch (sub) {
+				case "use":
+					await handleUse(rest, ctx);
+					return;
+				case "status":
+					await handleStatus(rest, ctx);
+					return;
+				case "clear":
+					await handleClear(rest, ctx);
+					return;
+				default:
+					notify(
+						ctx,
+						`Unknown /nano-gpt subcommand "${sub}" — use use <provider-id>, status, clear, or clear all.`,
+						"warning",
+					);
+			}
+		},
+	});
+
+	pi.on("before_provider_request", (event, ctx) => {
+		const model = ctx?.model;
+		if (model?.provider !== "nano-gpt") return undefined;
+		const modelId = typeof model.id === "string" && model.id.trim() !== "" ? model.id : undefined;
+		if (modelId === undefined) return undefined;
+		const payload = event?.payload;
+		if (!isRecord(payload) || typeof payload.model !== "string" || payload.model !== modelId) {
+			return undefined;
+		}
+		const routing = resolveEffectiveRouting(modelId, config, process.env);
+		const overrides = requestRoutingOverrides(routing);
+		if (Object.keys(overrides).length === 0) return undefined;
+		return { ...payload, ...overrides };
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		config = loadConfig();
+		currentCtx = ctx;
+		refreshBadge();
+	});
+
+	pi.on("model_select", (_event, ctx) => {
+		currentCtx = ctx;
+		refreshBadge();
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		// #12 clears the footer badge here on shutdown.
+		currentCtx = ctx;
+		refreshBadge();
+		currentCtx = undefined;
+	});
 
 	pi.registerProvider("nano-gpt", {
 		name: "nanoGPT",
