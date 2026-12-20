@@ -621,6 +621,188 @@ function describeCaching(mode: CachingMode): string {
 	return "omits caching and stickyProvider";
 }
 
+// ---------------------------------------------------------------------------
+// Live provider discovery (on-demand, interactive /nano-gpt picker only)
+// ---------------------------------------------------------------------------
+
+/** Canonical API host for key-based integrations (nanoGPT docs: API Hosts). */
+const API_HOST = "https://api.nano-gpt.com";
+
+/** Abort the discovery request if NanoGPT does not answer in time. */
+const DISCOVERY_TIMEOUT_MS = 10_000;
+
+export interface ProviderPricePair {
+	prompt?: number;
+	completion?: number;
+}
+
+export interface DiscoveredProvider {
+	provider: string;
+	available: boolean;
+	pricing?: ProviderPricePair;
+	maxOutputTokens?: number;
+	quantization?: string;
+	tps?: number;
+	ttftMs?: number;
+	promptCaching: boolean;
+}
+
+export interface ProviderDiscovery {
+	supportsProviderSelection: boolean;
+	defaultPrice?: ProviderPricePair;
+	providers: DiscoveredProvider[];
+}
+
+export type ProviderDiscoveryResult =
+	| { ok: true; discovery: ProviderDiscovery }
+	| { ok: false; error: string };
+
+/**
+ * Build `GET /api/models/<canonicalId>/providers`, encoding each `/`-split
+ * segment individually so literal slashes in model ids survive as path
+ * separators (the endpoint expects `z-ai/glm-5.3`, not `z-ai%2Fglm-5.3`).
+ */
+export function buildProvidersUrl(canonicalId: string): string {
+	const encoded = canonicalId
+		.split("/")
+		.map((segment) => encodeURIComponent(segment))
+		.join("/");
+	return `${API_HOST}/api/models/${encoded}/providers`;
+}
+
+/** Parse a `{ prompt, completion, unit }` (or number) price into per-million rates. */
+function parsePricePair(value: unknown): ProviderPricePair | undefined {
+	if (!isRecord(value)) return undefined;
+	const unit = value.unit;
+	const prompt = nonNegativeNumber(perMillionTokens(value.prompt ?? value.input, unit));
+	const completion = nonNegativeNumber(perMillionTokens(value.completion ?? value.output, unit));
+	if (prompt === undefined && completion === undefined) return undefined;
+	return { prompt, completion };
+}
+
+/**
+ * Defensively parse the providers endpoint payload. Returns undefined when the
+ * payload is not a provider-selection document (`providers` must be an array).
+ */
+export function parseProviderDiscovery(payload: unknown): ProviderDiscovery | undefined {
+	if (!isRecord(payload)) return undefined;
+	const rawProviders = payload.providers;
+	if (!Array.isArray(rawProviders)) return undefined;
+	const providers: DiscoveredProvider[] = [];
+	for (const raw of rawProviders) {
+		if (!isRecord(raw)) continue;
+		if (typeof raw.provider !== "string" || raw.provider.trim() === "") continue;
+		const features = isRecord(raw.features) ? raw.features : undefined;
+		const quantization =
+			typeof raw.quantization === "string" && raw.quantization.trim() !== ""
+				? raw.quantization.trim()
+				: undefined;
+		providers.push({
+			provider: raw.provider.trim(),
+			// Absent `available` is treated as available; only an explicit false hides a row.
+			available: raw.available !== false,
+			pricing: parsePricePair(raw.effectivePricing) ?? parsePricePair(raw.pricing),
+			maxOutputTokens: positiveNumber(raw.maxOutputTokens),
+			quantization,
+			tps: positiveNumber(raw.tps),
+			ttftMs: nonNegativeNumber(raw.ttftMs),
+			promptCaching: features?.promptCaching === true,
+		});
+	}
+	return {
+		// Absent flag means the model is selectable; fixed-route models say false explicitly.
+		supportsProviderSelection: payload.supportsProviderSelection !== false,
+		defaultPrice: parsePricePair(payload.defaultPrice),
+		providers,
+	};
+}
+
+function formatRate(value: number): string {
+	return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(4)));
+}
+
+/**
+ * One picker row: id, live pricing, prompt-cache support, TPS, TTFT,
+ * quantization, and max output only when it is lower than the catalog cap.
+ */
+export function formatProviderOption(provider: DiscoveredProvider, catalogMaxTokens?: number): string {
+	const parts: string[] = [provider.provider];
+	const price = provider.pricing;
+	if (price !== undefined) {
+		const { prompt, completion } = price;
+		if (prompt !== undefined && completion !== undefined) {
+			parts.push(`$${formatRate(prompt)}/$${formatRate(completion)} per 1M`);
+		} else if (prompt !== undefined) {
+			parts.push(`$${formatRate(prompt)} in per 1M`);
+		} else if (completion !== undefined) {
+			parts.push(`$${formatRate(completion)} out per 1M`);
+		}
+	}
+	parts.push(`prompt-cache: ${provider.promptCaching ? "yes" : "no"}`);
+	if (provider.tps !== undefined) parts.push(`${formatRate(provider.tps)} tps`);
+	if (provider.ttftMs !== undefined) parts.push(`${formatRate(provider.ttftMs)} ms TTFT`);
+	if (provider.quantization !== undefined) parts.push(`quant ${provider.quantization}`);
+	if (
+		provider.maxOutputTokens !== undefined &&
+		catalogMaxTokens !== undefined &&
+		provider.maxOutputTokens < catalogMaxTokens
+	) {
+		parts.push(`max out ${provider.maxOutputTokens}`);
+	}
+	return parts.join(" · ");
+}
+
+export interface ProviderDiscoveryOptions {
+	apiKey?: string;
+	signal?: AbortSignal;
+	timeoutMs?: number;
+}
+
+/**
+ * Fetch live upstream providers for one model. Every failure mode (non-OK,
+ * network throw, timeout/abort, malformed JSON, unexpected shape) resolves to
+ * an `{ ok: false, error }` value so nothing throws into the agent loop.
+ */
+export async function discoverProviders(
+	canonicalId: string,
+	options: ProviderDiscoveryOptions = {},
+): Promise<ProviderDiscoveryResult> {
+	const url = buildProvidersUrl(canonicalId);
+	const controller = new AbortController();
+	const external = options.signal;
+	const forwardAbort = () => controller.abort();
+	if (external !== undefined) {
+		if (external.aborted) controller.abort();
+		else external.addEventListener("abort", forwardAbort, { once: true });
+	}
+	const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DISCOVERY_TIMEOUT_MS);
+	const key = typeof options.apiKey === "string" ? options.apiKey.trim() : "";
+	try {
+		const response = await fetch(url, {
+			method: "GET",
+			signal: controller.signal,
+			headers: key !== "" ? { Authorization: `Bearer ${key}` } : {},
+		});
+		if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
+		let payload: unknown;
+		try {
+			payload = await response.json();
+		} catch {
+			return { ok: false, error: "malformed JSON response" };
+		}
+		const discovery = parseProviderDiscovery(payload);
+		if (discovery === undefined) return { ok: false, error: "unexpected response shape" };
+		return { ok: true, discovery };
+	} catch (err) {
+		if (controller.signal.aborted) return { ok: false, error: "request timed out or was aborted" };
+		const message = err instanceof Error && err.message !== "" ? err.message : "network error";
+		return { ok: false, error: message };
+	} finally {
+		clearTimeout(timer);
+		external?.removeEventListener?.("abort", forwardAbort);
+	}
+}
+
 export default function (pi: ExtensionAPI) {
 	// Last successfully discovered catalog. Re-published when a later refresh
 	// fails, so a transient error never empties the model list.
@@ -731,6 +913,193 @@ export default function (pi: ExtensionAPI) {
 			process.env,
 		);
 		notify(ctx, text, "info");
+	}
+
+	// --- interactive /nano-gpt picker (on-demand discovery) -------------------
+
+	/**
+	 * Resolve the discovery credential: Pi's model registry first, then the
+	 * NANOGPT_API_KEY env fallback. Registry access is optional and guarded — a
+	 * missing or rejecting registry must never block the env fallback.
+	 */
+	async function resolveDiscoveryKey(ctx: ExtensionCommandContext): Promise<string | undefined> {
+		const registry = (ctx as { modelRegistry?: { getApiKeyForProvider?: (provider: string) => unknown } } | undefined)
+			?.modelRegistry;
+		const resolver = registry?.getApiKeyForProvider;
+		if (typeof resolver === "function") {
+			try {
+				const resolved = await resolver.call(registry, "nano-gpt");
+				if (typeof resolved === "string" && resolved.trim() !== "") return resolved.trim();
+			} catch {
+				/* fall through to the env fallback */
+			}
+		}
+		const envKey = process.env.NANOGPT_API_KEY;
+		return typeof envKey === "string" && envKey.trim() !== "" ? envKey.trim() : undefined;
+	}
+
+	/** Show a select dialog; cancellation (undefined) and UI errors resolve undefined. */
+	async function safeSelect(
+		ctx: ExtensionCommandContext,
+		title: string,
+		options: string[],
+	): Promise<string | undefined> {
+		try {
+			const choice = await ctx.ui.select(title, options);
+			return typeof choice === "string" ? choice : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	type MenuAction =
+		| { kind: "pin"; provider: string }
+		| { kind: "auto" }
+		| { kind: "sort" }
+		| { kind: "caching" }
+		| { kind: "status" };
+
+	/** Clear only the active model's provider pin, keeping its sort/caching overrides. */
+	async function clearPin(modelId: string, ctx: ExtensionCommandContext): Promise<void> {
+		const saved = await commitConfig(withModelEntry(modelId, ({ provider: _provider, ...keep }) => keep));
+		if (!saved) {
+			notify(ctx, `Could not clear provider pin for ${modelId} — configuration file is unwritable.`, "error");
+			return;
+		}
+		notify(ctx, `Cleared provider pin for nano-gpt model ${modelId} — back to Auto routing.`, "info");
+		refreshBadge();
+	}
+
+	/** Nested sort menu: per-model and global values plus clear, routed through handleSort. */
+	async function runSortMenu(ctx: ExtensionCommandContext, modelId: string): Promise<void> {
+		const entries: Array<{ label: string; args: string }> = [];
+		for (const value of PROVIDER_SORT_VALUES) {
+			entries.push({ label: `Model sort: ${value}`, args: `--model ${value}` });
+		}
+		entries.push({ label: "Model sort: clear", args: "--model clear" });
+		for (const value of PROVIDER_SORT_VALUES) {
+			entries.push({ label: `Global sort: ${value}`, args: value });
+		}
+		entries.push({ label: "Global sort: clear", args: "clear" });
+		const choice = await safeSelect(
+			ctx,
+			`nano-gpt provider.sort for ${modelId}`,
+			entries.map((entry) => entry.label),
+		);
+		const picked = entries.find((entry) => entry.label === choice);
+		if (picked === undefined) return;
+		await handleSort(picked.args, ctx);
+	}
+
+	/** Nested caching menu: per-model and global modes plus clear, routed through handleCaching. */
+	async function runCachingMenu(ctx: ExtensionCommandContext, modelId: string): Promise<void> {
+		const entries: Array<{ label: string; args: string }> = [];
+		for (const mode of CACHING_MODE_VALUES) {
+			entries.push({ label: `Model caching: ${mode}`, args: mode });
+		}
+		entries.push({ label: "Model caching: clear", args: "clear" });
+		for (const mode of CACHING_MODE_VALUES) {
+			entries.push({ label: `Global caching: ${mode}`, args: `--global ${mode}` });
+		}
+		entries.push({ label: "Global caching: clear", args: "--global clear" });
+		const choice = await safeSelect(
+			ctx,
+			`nano-gpt prompt-cache routing for ${modelId}`,
+			entries.map((entry) => entry.label),
+		);
+		const picked = entries.find((entry) => entry.label === choice);
+		if (picked === undefined) return;
+		await handleCaching(picked.args, ctx);
+	}
+
+	async function runMenuAction(action: MenuAction, ctx: ExtensionCommandContext, modelId: string): Promise<void> {
+		switch (action.kind) {
+			case "pin":
+				await handleUse(action.provider, ctx);
+				return;
+			case "auto":
+				await clearPin(modelId, ctx);
+				return;
+			case "sort":
+				await runSortMenu(ctx, modelId);
+				return;
+			case "caching":
+				await runCachingMenu(ctx, modelId);
+				return;
+			case "status":
+				await showRouting(ctx);
+				return;
+		}
+	}
+
+	/**
+	 * `/nano-gpt` with no arguments: interactive picker on a nano-gpt model in UI
+	 * mode; otherwise a clean status report. Discovery only runs here — never at
+	 * startup, in lifecycle handlers, or inside `refreshModels`.
+	 */
+	async function handlePicker(ctx: ExtensionCommandContext): Promise<void> {
+		const active = activeNanoGptModel(ctx);
+		const ui = ctx?.ui;
+		if (!ctx?.hasUI || active === undefined || typeof ui?.select !== "function") {
+			await showRouting(ctx);
+			return;
+		}
+		const modelId = active.id;
+		const catalogMaxTokens = positiveNumber(ctx.model?.maxTokens);
+		const discovery = await discoverProviders(modelId, {
+			apiKey: await resolveDiscoveryKey(ctx),
+			signal: ctx.signal,
+		});
+		if (!discovery.ok) {
+			notify(
+				ctx,
+				`Could not load upstream providers for nano-gpt model ${modelId}: ${discovery.error}. Showing current routing status instead.`,
+				"warning",
+			);
+			await showRouting(ctx);
+			return;
+		}
+		const result = discovery.discovery;
+		const entries: Array<{ label: string; action: MenuAction }> = [];
+		if (!result.supportsProviderSelection) {
+			notify(
+				ctx,
+				`nano-gpt model ${modelId} runs on a fixed upstream route (provider selection is not available) — provider pins are not offered. Sort, caching, and status remain available.`,
+				"info",
+			);
+			entries.push({ label: "Sort…", action: { kind: "sort" } });
+			entries.push({ label: "Caching…", action: { kind: "caching" } });
+			entries.push({ label: "Status", action: { kind: "status" } });
+		} else {
+			const available = result.providers.filter((provider) => provider.available);
+			if (available.length === 0) {
+				notify(ctx, `No available upstream providers were reported for nano-gpt model ${modelId}.`, "warning");
+			}
+			for (const provider of available) {
+				entries.push({
+					label: formatProviderOption(provider, catalogMaxTokens),
+					action: { kind: "pin", provider: provider.provider },
+				});
+			}
+			entries.push({ label: "Auto (clear pin)", action: { kind: "auto" } });
+			entries.push({ label: "Sort…", action: { kind: "sort" } });
+			entries.push({ label: "Caching…", action: { kind: "caching" } });
+		}
+		const defaultPrice = result.defaultPrice;
+		const priceHint =
+			defaultPrice?.prompt !== undefined && defaultPrice?.completion !== undefined
+				? ` (default $${formatRate(defaultPrice.prompt)}/$${formatRate(defaultPrice.completion)} per 1M)`
+				: "";
+		const choice = await safeSelect(
+			ctx,
+			result.supportsProviderSelection
+				? `nano-gpt upstream providers for ${modelId}${priceHint}`
+				: `nano-gpt routing for ${modelId} (fixed upstream route)`,
+			entries.map((entry) => entry.label),
+		);
+		const picked = entries.find((entry) => entry.label === choice);
+		if (picked === undefined) return;
+		await runMenuAction(picked.action, ctx, modelId);
 	}
 
 	function persistFailed(ctx: ExtensionCommandContext, what: string): void {
@@ -1003,17 +1372,13 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("nano-gpt", {
 		description:
-			"Inspect and control nano-gpt routing: /nano-gpt use <provider-id> | sort [value|clear] [--model] | caching [off|on|sticky|clear] [--global] | status | clear [all]",
+			"Inspect and control nano-gpt routing: /nano-gpt (interactive provider picker) | use <provider-id> | sort [value|clear] [--model] | caching [off|on|sticky|clear] [--global] | status | clear [all]",
 		getArgumentCompletions: (argumentPrefix: string) => nanoGptArgumentCompletions(argumentPrefix),
 		handler: async (rawArgs, ctx) => {
 			currentCtx = ctx;
 			const raw = String(rawArgs ?? "").trim();
 			if (raw === "") {
-				notify(
-					ctx,
-					"nano-gpt routing: /nano-gpt use <provider-id> | sort [value|clear] [--model] | caching [off|on|sticky|clear] [--global] | status | clear [all]",
-					"info",
-				);
+				await handlePicker(ctx);
 				return;
 			}
 			const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(raw);

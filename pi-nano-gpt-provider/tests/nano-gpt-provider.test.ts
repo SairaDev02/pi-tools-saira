@@ -4,8 +4,10 @@
  *
  * Covers detailed-catalog mapping (capabilities, context/output limits, at-cost
  * pricing including per-1k cache rates), snapshot persistence and restore,
- * catalog sort selection, and every refresh failure path — all against a
- * stubbed fetch, no pi runtime needed.
+ * catalog sort selection, every refresh failure path, routing config and the
+ * /nano-gpt command spine, provider.sort and prompt-cache routing, the
+ * zero-token footer badge, and live provider discovery with the interactive
+ * picker — all against a stubbed fetch, no pi runtime needed, no network.
  */
 
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,8 +15,12 @@ import os from "node:os";
 import path from "node:path";
 import nanoGptProvider, {
 	buildModelsUrl,
+	buildProvidersUrl,
+	discoverProviders,
+	formatProviderOption,
 	mapNanoGptModel,
 	modelsFromStored,
+	parseProviderDiscovery,
 	requestedSort,
 } from "../src/nano-gpt-provider.ts";
 
@@ -593,7 +599,11 @@ const routingFile = (name: string) => path.join(routingTempRoot, `${name}.json`)
 
 			notices.length = 0;
 			await run("   ", ctx);
-			check("empty args notify usage cleanly", notices.length === 1, JSON.stringify(notices));
+			check(
+				"empty args without select UI falls back to status report",
+				notices.length === 1 && /nano-gpt routing for model-a/.test(notices[0].message),
+				JSON.stringify(notices),
+			);
 		},
 	);
 }
@@ -1800,6 +1810,942 @@ function lastBadge(statuses: Array<[string, string | undefined]>): string | unde
 				throwing.notices.some((n) => /Pinned/i.test(n.message)),
 				JSON.stringify(throwing.notices),
 			);
+		},
+	);
+}
+
+// --- 8. live provider discovery + interactive picker (#13) ------------------
+console.log("\n== live provider discovery + interactive picker ==");
+
+const DISCOVERY_URL = "https://api.nano-gpt.com/api/models/z-ai/glm-5.3/providers";
+
+const DISCOVERY_PAYLOAD = {
+	supportsProviderSelection: true,
+	defaultPrice: { prompt: 0.2, completion: 0.8, unit: "per_million_tokens" },
+	providers: [
+		{
+			provider: "chutes",
+			available: true,
+			pricing: { prompt: 0.25, completion: 1, unit: "per_million_tokens" },
+			effectivePricing: { prompt: 0.2, completion: 0.8, unit: "per_million_tokens" },
+			maxOutputTokens: 16_384,
+			quantization: "fp8",
+			tps: 45.2,
+			ttftMs: 320,
+			features: { promptCaching: true },
+		},
+		{
+			provider: "nebius",
+			available: true,
+			pricing: { prompt: 0.5, completion: 1.5, unit: "per_million_tokens" },
+			maxOutputTokens: 32_768,
+			quantization: "bf16",
+			tps: 30,
+			ttftMs: 500,
+			features: { promptCaching: false },
+		},
+		{
+			provider: "downhost",
+			available: false,
+			pricing: { prompt: 0.1, completion: 0.3, unit: "per_million_tokens" },
+			features: { promptCaching: false },
+		},
+	],
+};
+
+const CHUTES_LABEL = formatProviderOption(
+	parseProviderDiscovery(DISCOVERY_PAYLOAD)!.providers[0],
+	65_536,
+);
+
+function makePickerContext(
+	model: any,
+	script: Array<string | undefined>,
+	options: {
+		hasUI?: boolean;
+		registryKey?: string;
+		registryThrows?: boolean;
+		noRegistry?: boolean;
+		selectThrows?: boolean;
+		noSelect?: boolean;
+	} = {},
+) {
+	const notices: Array<{ message: string; type: string | undefined }> = [];
+	const statuses: Array<[string, string | undefined]> = [];
+	const selectCalls: Array<{ title: string; options: string[] }> = [];
+	const queue = [...script];
+	const ui: any = {
+		notify: (message: string, type?: string) => {
+			notices.push({ message, type });
+		},
+		setStatus: (key: string, text: string | undefined) => {
+			statuses.push([key, text]);
+		},
+	};
+	if (!options.noSelect) {
+		ui.select = async (title: string, choices: string[]) => {
+			selectCalls.push({ title, options: [...choices] });
+			if (options.selectThrows) throw new Error("select boom");
+			return queue.shift();
+		};
+	}
+	const ctx: any = { hasUI: options.hasUI ?? true, model, ui };
+	if (!options.noRegistry) {
+		ctx.modelRegistry = {
+			getApiKeyForProvider: async (_provider: string) => {
+				if (options.registryThrows) throw new Error("registry boom");
+				return options.registryKey;
+			},
+		};
+	}
+	return { ctx, notices, statuses, selectCalls };
+}
+
+// URL construction and defensive parsing (pure, no fetch).
+{
+	check(
+		"providers URL preserves literal slash in canonical model id",
+		buildProvidersUrl("z-ai/glm-5.3") === DISCOVERY_URL,
+		buildProvidersUrl("z-ai/glm-5.3"),
+	);
+	const encoded = buildProvidersUrl("meta-llama/Llama 3.3 (70B)");
+	check(
+		"providers URL encodes each segment individually",
+		encoded === "https://api.nano-gpt.com/api/models/meta-llama/Llama%203.3%20(70B)/providers" &&
+			!encoded.includes("%2F"),
+		encoded,
+	);
+	const queryEncoded = buildProvidersUrl("openai/gpt?x=1&y=2");
+	check(
+		"providers URL encodes query characters inside a segment",
+		queryEncoded === "https://api.nano-gpt.com/api/models/openai/gpt%3Fx%3D1%26y%3D2/providers",
+		queryEncoded,
+	);
+	check(
+		"discovery parse rejects non-object and missing providers",
+		parseProviderDiscovery(null) === undefined &&
+			parseProviderDiscovery([]) === undefined &&
+			parseProviderDiscovery({ supportsProviderSelection: true }) === undefined,
+	);
+	const parsed = parseProviderDiscovery(DISCOVERY_PAYLOAD);
+	check(
+		"discovery parse keeps flags and rows",
+		parsed?.supportsProviderSelection === true && parsed?.providers.length === 3,
+		JSON.stringify(parsed),
+	);
+	check(
+		"discovery parse prefers effectivePricing over pricing",
+		parsed?.providers[0]?.pricing?.prompt === 0.2 && parsed?.providers[0]?.pricing?.completion === 0.8,
+		JSON.stringify(parsed?.providers[0]),
+	);
+	check(
+		"discovery parse reads features.promptCaching",
+		parsed?.providers[0]?.promptCaching === true && parsed?.providers[1]?.promptCaching === false,
+		JSON.stringify(parsed?.providers.map((p) => p.promptCaching)),
+	);
+	check(
+		"discovery parse reads defaultPrice and availability",
+		parsed?.defaultPrice?.prompt === 0.2 &&
+			parsed?.defaultPrice?.completion === 0.8 &&
+			parsed?.providers[2]?.available === false,
+		JSON.stringify(parsed?.defaultPrice),
+	);
+	const defaults = parseProviderDiscovery({
+		providers: [
+			{ provider: "solo" },
+			{ provider: "   " },
+			"junk",
+			{ provider: "perk", pricing: { prompt: 0.001, completion: 0.002, unit: "per_1k_tokens" } },
+		],
+	});
+	check(
+		"discovery parse defaults absent flag to selectable and available",
+		defaults?.supportsProviderSelection === true && defaults?.providers[0]?.available === true,
+		JSON.stringify(defaults),
+	);
+	check(
+		"discovery parse skips invalid provider rows",
+		defaults?.providers.length === 2 && defaults?.providers[1]?.provider === "perk",
+		JSON.stringify(defaults?.providers.map((p) => p.provider)),
+	);
+	check(
+		"discovery parse scales per-1k provider pricing",
+		defaults?.providers[1]?.pricing?.prompt === 1 && defaults?.providers[1]?.pricing?.completion === 2,
+		JSON.stringify(defaults?.providers[1]?.pricing),
+	);
+	check(
+		"discovery parse reads explicit fixed route",
+		parseProviderDiscovery({ supportsProviderSelection: false, providers: [] })?.supportsProviderSelection === false,
+	);
+
+	const row = formatProviderOption(parsed!.providers[0], 65_536);
+	check("provider row starts with id", row.startsWith("chutes "), row);
+	check("provider row shows live pricing", row.includes("$0.2/$0.8 per 1M"), row);
+	check("provider row shows prompt-cache support", row.includes("prompt-cache: yes"), row);
+	check("provider row shows tps", row.includes("45.2 tps"), row);
+	check("provider row shows ttft", row.includes("320 ms TTFT"), row);
+	check("provider row shows quantization", row.includes("quant fp8"), row);
+	check("provider row shows maxOutputTokens below catalog cap", row.includes("max out 16384"), row);
+	const cappedRow = formatProviderOption(parsed!.providers[0], 8192);
+	check("provider row omits maxOutputTokens at/above catalog cap", !cappedRow.includes("max out"), cappedRow);
+	const noCacheRow = formatProviderOption(parsed!.providers[1], 65_536);
+	check("provider row reports missing prompt cache", noCacheRow.includes("prompt-cache: no"), noCacheRow);
+}
+
+// Discovery URL, auth header preference, env fallback, and no-key request.
+{
+	const file = routingFile("picker-auth");
+	writeFileSync(file, JSON.stringify({}), "utf8");
+	const baseEnv = { NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined };
+	await withRoutingEnv({ ...baseEnv, NANOGPT_API_KEY: "sk-env" }, async () => {
+		const ext = createExtension();
+		const run = commandHandler(ext);
+		const model = { provider: "nano-gpt", id: "z-ai/glm-5.3", maxTokens: 65_536 };
+
+		const restoreRegistry = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+		try {
+			const picker = makePickerContext(model, [undefined], { registryKey: "sk-registry" });
+			await run("", picker.ctx);
+			check("picker fetches canonical providers URL", fetchCalls[0]?.url === DISCOVERY_URL, fetchCalls[0]?.url);
+			check("picker uses GET", fetchCalls[0]?.init?.method === "GET", JSON.stringify(fetchCalls[0]?.init?.method));
+			check(
+				"picker prefers registry key over env key",
+				fetchCalls[0]?.init?.headers?.Authorization === "Bearer sk-registry",
+				JSON.stringify(fetchCalls[0]?.init?.headers),
+			);
+		} finally {
+			restoreRegistry();
+		}
+
+		const restoreEnv = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+		try {
+			const picker = makePickerContext(model, [undefined]);
+			await run("", picker.ctx);
+			check(
+				"picker falls back to env key when registry has none",
+				fetchCalls[0]?.init?.headers?.Authorization === "Bearer sk-env",
+				JSON.stringify(fetchCalls[0]?.init?.headers),
+			);
+		} finally {
+			restoreEnv();
+		}
+
+		const restoreThrow = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+		try {
+			const picker = makePickerContext(model, [undefined], { registryThrows: true });
+			await run("", picker.ctx);
+			check(
+				"rejecting registry falls back to env key",
+				fetchCalls[0]?.init?.headers?.Authorization === "Bearer sk-env",
+				JSON.stringify(fetchCalls[0]?.init?.headers),
+			);
+		} finally {
+			restoreThrow();
+		}
+	});
+	await withRoutingEnv({ ...baseEnv, NANOGPT_API_KEY: undefined }, async () => {
+		const ext = createExtension();
+		const run = commandHandler(ext);
+		const model = { provider: "nano-gpt", id: "z-ai/glm-5.3", maxTokens: 8192 };
+		const restore = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+		try {
+			const picker = makePickerContext(model, [undefined]);
+			await run("", picker.ctx);
+			check(
+				"no key sends no Authorization header",
+				fetchCalls[0]?.init?.headers?.Authorization === undefined,
+				JSON.stringify(fetchCalls[0]?.init?.headers),
+			);
+		} finally {
+			restore();
+		}
+	});
+}
+
+// Picker menu contents, pin selection, persistence, badge refresh, catalog isolation.
+{
+	const file = routingFile("picker-pin");
+	writeFileSync(file, JSON.stringify({}), "utf8");
+	await withRoutingEnv(
+		{
+			NANOGPT_PROVIDER_CONFIG: file,
+			NANOGPT_PROVIDER_SORT: undefined,
+			NANOGPT_PROVIDER_CACHING: undefined,
+			NANOGPT_API_KEY: "sk-env",
+		},
+		async () => {
+			const ext = createExtension();
+			const run = commandHandler(ext);
+			const model = {
+				provider: "nano-gpt",
+				id: "z-ai/glm-5.3",
+				maxTokens: 65_536,
+				cost: { input: 0.5, output: 1.5, cacheRead: 0.5, cacheWrite: 0.5 },
+			};
+			const modelSnapshot = JSON.stringify(model);
+
+			const restore = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, [undefined]);
+				await run("", picker.ctx);
+				const options = picker.selectCalls[0]?.options ?? [];
+				check(
+					"picker title names the active model and default price",
+					/z-ai\/glm-5\.3/.test(picker.selectCalls[0]?.title ?? "") &&
+						picker.selectCalls[0]?.title.includes("$0.2/$0.8 per 1M"),
+					picker.selectCalls[0]?.title,
+				);
+				check(
+					"picker lists available provider with full live metadata",
+					options.some(
+						(o) =>
+							o.startsWith("chutes ") &&
+							o.includes("$0.2/$0.8 per 1M") &&
+							o.includes("prompt-cache: yes") &&
+							o.includes("45.2 tps") &&
+							o.includes("320 ms TTFT") &&
+							o.includes("quant fp8") &&
+							o.includes("max out 16384"),
+					),
+					JSON.stringify(options),
+				);
+				check(
+					"picker lists second provider",
+					options.some((o) => o.startsWith("nebius ") && o.includes("prompt-cache: no")),
+					JSON.stringify(options),
+				);
+				check(
+					"picker excludes unavailable providers",
+					!options.some((o) => o.includes("downhost")),
+					JSON.stringify(options),
+				);
+				check(
+					"picker offers Auto, Sort…, and Caching…",
+					options.includes("Auto (clear pin)") && options.includes("Sort…") && options.includes("Caching…"),
+					JSON.stringify(options),
+				);
+				check("cancelled picker writes no config", JSON.stringify(readJsonIfAny(file)) === "{}", JSON.stringify(readJsonIfAny(file)));
+				check("cancelled picker leaves badge untouched", picker.statuses.length === 0, JSON.stringify(picker.statuses));
+			} finally {
+				restore();
+			}
+
+			const restorePin = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, [CHUTES_LABEL]);
+				await run("", picker.ctx);
+				const saved = readJsonIfAny(file);
+				check(
+					"picker pin persists provider for active model",
+					saved?.models?.["z-ai/glm-5.3"]?.provider === "chutes",
+					JSON.stringify(saved),
+				);
+				check(
+					"picker pin notifies PAYG markup warning",
+					picker.notices.some((n) => n.type === "warning" && /PAYG/i.test(n.message) && /5%/.test(n.message) && /markup/i.test(n.message)),
+					JSON.stringify(picker.notices),
+				);
+				check(
+					"picker pin refreshes footer badge",
+					lastBadge(picker.statuses) === "nano-gpt: chutes",
+					JSON.stringify(picker.statuses),
+				);
+				check(
+					"picker pin leaves cached catalog model costs untouched",
+					JSON.stringify(model) === modelSnapshot,
+					JSON.stringify(model),
+				);
+			} finally {
+				restorePin();
+			}
+		},
+	);
+}
+
+// Auto (clear pin) removes only the pin and keeps sort/caching overrides.
+{
+	const file = routingFile("picker-auto");
+	writeFileSync(
+		file,
+		JSON.stringify({ models: { "z-ai/glm-5.3": { provider: "chutes", sort: "price", caching: "on" } } }),
+		"utf8",
+	);
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const run = commandHandler(ext);
+			const restore = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const picker = makePickerContext(
+					{ provider: "nano-gpt", id: "z-ai/glm-5.3", maxTokens: 65_536 },
+					["Auto (clear pin)"],
+				);
+				await run("", picker.ctx);
+				const saved = readJsonIfAny(file);
+				check(
+					"Auto clears the provider pin",
+					saved?.models?.["z-ai/glm-5.3"]?.provider === undefined,
+					JSON.stringify(saved),
+				);
+				check(
+					"Auto keeps per-model sort and caching",
+					saved?.models?.["z-ai/glm-5.3"]?.sort === "price" && saved?.models?.["z-ai/glm-5.3"]?.caching === "on",
+					JSON.stringify(saved),
+				);
+				check(
+					"Auto notifies and refreshes badge",
+					picker.notices.some((n) => /auto/i.test(n.message)) &&
+						lastBadge(picker.statuses) === "nano-gpt: sort=price+cache",
+					JSON.stringify({ notices: picker.notices, statuses: picker.statuses }),
+				);
+			} finally {
+				restore();
+			}
+		},
+	);
+}
+
+// Sort… nested menu: per-model, global, clear, and cancellation.
+{
+	const file = routingFile("picker-sort");
+	writeFileSync(file, JSON.stringify({}), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const run = commandHandler(ext);
+			const model = { provider: "nano-gpt", id: "z-ai/glm-5.3", maxTokens: 65_536 };
+
+			const restoreModel = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, ["Sort…", "Model sort: price"]);
+				await run("", picker.ctx);
+				check(
+					"Sort… opens a nested sort menu",
+					picker.selectCalls.length === 2 && /provider\.sort/.test(picker.selectCalls[1]?.title ?? ""),
+					JSON.stringify(picker.selectCalls.map((c) => c.title)),
+				);
+				const nested = picker.selectCalls[1]?.options ?? [];
+				check(
+					"nested sort menu lists per-model values and clear",
+					ALL_SORT_VALUES.every((v) => nested.includes(`Model sort: ${v}`)) && nested.includes("Model sort: clear"),
+					JSON.stringify(nested),
+				);
+				check(
+					"nested sort menu lists global values and clear",
+					ALL_SORT_VALUES.every((v) => nested.includes(`Global sort: ${v}`)) && nested.includes("Global sort: clear"),
+					JSON.stringify(nested),
+				);
+				check(
+					"Sort… persists per-model sort",
+					readJsonIfAny(file)?.models?.["z-ai/glm-5.3"]?.sort === "price",
+					JSON.stringify(readJsonIfAny(file)),
+				);
+				check(
+					"Sort… warns PAYG for ranking sort",
+					picker.notices.some((n) => n.type === "warning" && /PAYG/i.test(n.message)),
+					JSON.stringify(picker.notices),
+				);
+				check(
+					"Sort… refreshes badge",
+					lastBadge(picker.statuses) === "nano-gpt: sort=price",
+					JSON.stringify(picker.statuses),
+				);
+			} finally {
+				restoreModel();
+			}
+
+			const restoreGlobal = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, ["Sort…", "Global sort: latency"]);
+				await run("", picker.ctx);
+				check(
+					"Sort… sets global sort",
+					readJsonIfAny(file)?.sort === "latency",
+					JSON.stringify(readJsonIfAny(file)),
+				);
+			} finally {
+				restoreGlobal();
+			}
+
+			const restoreClear = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, ["Sort…", "Model sort: clear"]);
+				await run("", picker.ctx);
+				const saved = readJsonIfAny(file);
+				check(
+					"Sort… clears the per-model sort override",
+					saved?.models?.["z-ai/glm-5.3"] === undefined && saved?.sort === "latency",
+					JSON.stringify(saved),
+				);
+			} finally {
+				restoreClear();
+			}
+
+			const restoreCancel = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const before = JSON.stringify(readJsonIfAny(file));
+				const picker = makePickerContext(model, ["Sort…", undefined]);
+				await run("", picker.ctx);
+				check(
+					"cancelled nested sort menu changes nothing",
+					JSON.stringify(readJsonIfAny(file)) === before && picker.statuses.length === 0,
+					JSON.stringify(readJsonIfAny(file)),
+				);
+			} finally {
+				restoreCancel();
+			}
+		},
+	);
+}
+
+// Caching… nested menu: per-model, global warning, clear, and cancellation.
+{
+	const file = routingFile("picker-caching");
+	writeFileSync(file, JSON.stringify({}), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const run = commandHandler(ext);
+			const model = { provider: "nano-gpt", id: "z-ai/glm-5.3", maxTokens: 65_536 };
+
+			const restoreModel = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, ["Caching…", "Model caching: sticky"]);
+				await run("", picker.ctx);
+				check(
+					"Caching… opens a nested caching menu",
+					picker.selectCalls.length === 2 && /cache/i.test(picker.selectCalls[1]?.title ?? ""),
+					JSON.stringify(picker.selectCalls.map((c) => c.title)),
+				);
+				const nested = picker.selectCalls[1]?.options ?? [];
+				check(
+					"nested caching menu lists per-model modes and clear",
+					["off", "on", "sticky"].every((m) => nested.includes(`Model caching: ${m}`)) &&
+						nested.includes("Model caching: clear"),
+					JSON.stringify(nested),
+				);
+				check(
+					"nested caching menu lists global modes and clear",
+					["off", "on", "sticky"].every((m) => nested.includes(`Global caching: ${m}`)) &&
+						nested.includes("Global caching: clear"),
+					JSON.stringify(nested),
+				);
+				check(
+					"Caching… persists per-model sticky",
+					readJsonIfAny(file)?.models?.["z-ai/glm-5.3"]?.caching === "sticky",
+					JSON.stringify(readJsonIfAny(file)),
+				);
+				check(
+					"Caching… refreshes badge",
+					lastBadge(picker.statuses) === "nano-gpt: sticky-cache",
+					JSON.stringify(picker.statuses),
+				);
+			} finally {
+				restoreModel();
+			}
+
+			const restoreGlobalOn = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, ["Caching…", "Global caching: on"]);
+				await run("", picker.ctx);
+				check(
+					"Caching… sets global caching on",
+					readJsonIfAny(file)?.caching === "on",
+					JSON.stringify(readJsonIfAny(file)),
+				);
+				check(
+					"Caching… global on warns about cache-capable providers",
+					picker.notices.some(
+						(n) => n.type === "warning" && /cache-capable/i.test(n.message) && /caching: true/i.test(n.message),
+					),
+					JSON.stringify(picker.notices),
+				);
+			} finally {
+				restoreGlobalOn();
+			}
+
+			const restoreGlobalClear = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, ["Caching…", "Global caching: clear"]);
+				await run("", picker.ctx);
+				check(
+					"Caching… clears global caching",
+					readJsonIfAny(file)?.caching === undefined,
+					JSON.stringify(readJsonIfAny(file)),
+				);
+			} finally {
+				restoreGlobalClear();
+			}
+
+			const restoreCancel = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const before = JSON.stringify(readJsonIfAny(file));
+				const picker = makePickerContext(model, ["Caching…", undefined]);
+				await run("", picker.ctx);
+				check(
+					"cancelled nested caching menu changes nothing",
+					JSON.stringify(readJsonIfAny(file)) === before && picker.statuses.length === 0,
+					JSON.stringify(readJsonIfAny(file)),
+				);
+			} finally {
+				restoreCancel();
+			}
+		},
+	);
+}
+
+// Fixed-route models: inform instead of pins; Sort…/Caching…/Status stay available.
+{
+	const FIXED_PAYLOAD = {
+		supportsProviderSelection: false,
+		providers: [{ provider: "should-not-show", available: true, pricing: { prompt: 0.1, completion: 0.2 } }],
+	};
+	const file = routingFile("picker-fixed");
+	writeFileSync(file, JSON.stringify({}), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const run = commandHandler(ext);
+			const model = { provider: "nano-gpt", id: "fixed/route-model", maxTokens: 32_768 };
+
+			const restoreMenu = stubFetch(() => jsonResponse(FIXED_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, [undefined]);
+				await run("", picker.ctx);
+				check(
+					"fixed-route model informs user instead of offering pins",
+					picker.notices.some((n) => /fixed upstream route/i.test(n.message) && /not offered/i.test(n.message)),
+					JSON.stringify(picker.notices),
+				);
+				const options = picker.selectCalls[0]?.options ?? [];
+				check(
+					"fixed-route menu omits provider pins and Auto",
+					!options.some((o) => o.includes("should-not-show")) && !options.includes("Auto (clear pin)"),
+					JSON.stringify(options),
+				);
+				check(
+					"fixed-route menu offers Sort…, Caching…, and Status",
+					options.includes("Sort…") && options.includes("Caching…") && options.includes("Status") && options.length === 3,
+					JSON.stringify(options),
+				);
+				check(
+					"fixed-route menu title names the fixed route",
+					/fixed upstream route/.test(picker.selectCalls[0]?.title ?? ""),
+					picker.selectCalls[0]?.title,
+				);
+			} finally {
+				restoreMenu();
+			}
+
+			const restoreSort = stubFetch(() => jsonResponse(FIXED_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, ["Sort…", "Model sort: speed"]);
+				await run("", picker.ctx);
+				check(
+					"fixed-route model still allows per-model sort",
+					readJsonIfAny(file)?.models?.["fixed/route-model"]?.sort === "speed",
+					JSON.stringify(readJsonIfAny(file)),
+				);
+			} finally {
+				restoreSort();
+			}
+
+			const restoreCaching = stubFetch(() => jsonResponse(FIXED_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, ["Caching…", "Model caching: on"]);
+				await run("", picker.ctx);
+				check(
+					"fixed-route model still allows caching",
+					readJsonIfAny(file)?.models?.["fixed/route-model"]?.caching === "on",
+					JSON.stringify(readJsonIfAny(file)),
+				);
+			} finally {
+				restoreCaching();
+			}
+
+			const restoreStatus = stubFetch(() => jsonResponse(FIXED_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, ["Status"]);
+				await run("", picker.ctx);
+				check(
+					"fixed-route Status shows the routing report",
+					picker.notices.some((n) => /nano-gpt routing for fixed\/route-model/.test(n.message)),
+					JSON.stringify(picker.notices),
+				);
+			} finally {
+				restoreStatus();
+			}
+		},
+	);
+}
+
+// Non-UI, non-nano-gpt, missing select, and no-model fallbacks make no request.
+{
+	const file = routingFile("picker-fallback");
+	writeFileSync(file, JSON.stringify({ models: { "z-ai/glm-5.3": { provider: "chutes" } } }), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const run = commandHandler(ext);
+			const restore = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const noUi = makePickerContext(
+					{ provider: "nano-gpt", id: "z-ai/glm-5.3", maxTokens: 65_536 },
+					[],
+					{ hasUI: false },
+				);
+				await run("", noUi.ctx);
+				check(
+					"non-UI falls back to the status report",
+					noUi.notices.some(
+						(n) => /nano-gpt routing for z-ai\/glm-5\.3/.test(n.message) && /provider pin: chutes/.test(n.message),
+					),
+					JSON.stringify(noUi.notices),
+				);
+				check(
+					"non-UI makes no discovery request or dialog",
+					fetchCalls.length === 0 && noUi.selectCalls.length === 0,
+					JSON.stringify(fetchCalls),
+				);
+
+				const foreign = makePickerContext({ provider: "openai", id: "gpt-5", maxTokens: 8192 }, []);
+				await run("", foreign.ctx);
+				check(
+					"non-nano-gpt model falls back to status without discovery",
+					foreign.notices.some((n) => /not a nano-gpt/i.test(n.message)) && fetchCalls.length === 0,
+					JSON.stringify(foreign.notices),
+				);
+
+				const noSelect = makePickerContext(
+					{ provider: "nano-gpt", id: "z-ai/glm-5.3", maxTokens: 65_536 },
+					[],
+					{ noSelect: true },
+				);
+				await run("", noSelect.ctx);
+				check(
+					"missing select capability falls back to status without discovery",
+					noSelect.notices.some((n) => /nano-gpt routing for z-ai\/glm-5\.3/.test(n.message)) && fetchCalls.length === 0,
+					JSON.stringify(noSelect.notices),
+				);
+
+				const noModel = makePickerContext(undefined, []);
+				await run("", noModel.ctx);
+				check(
+					"no active model falls back to status without discovery",
+					noModel.notices.some((n) => /no active model/i.test(n.message)) && fetchCalls.length === 0,
+					JSON.stringify(noModel.notices),
+				);
+			} finally {
+				restore();
+			}
+		},
+	);
+}
+
+// Discovery failure absorption: HTTP, network throw, malformed JSON, bad shape, timeout.
+{
+	const file = routingFile("picker-errors");
+	writeFileSync(file, JSON.stringify({}), "utf8");
+	await withRoutingEnv(
+		{
+			NANOGPT_PROVIDER_CONFIG: file,
+			NANOGPT_PROVIDER_SORT: undefined,
+			NANOGPT_PROVIDER_CACHING: undefined,
+			NANOGPT_API_KEY: "sk-env",
+		},
+		async () => {
+			const ext = createExtension();
+			const run = commandHandler(ext);
+			const model = { provider: "nano-gpt", id: "z-ai/glm-5.3", maxTokens: 65_536 };
+
+			const restoreHttp = stubFetch(() => jsonResponse({ error: "boom" }, 503));
+			try {
+				const picker = makePickerContext(model, []);
+				let threw = false;
+				try {
+					await run("", picker.ctx);
+				} catch {
+					threw = true;
+				}
+				check(
+					"HTTP non-OK discovery absorbed with informative notice",
+					!threw && picker.notices.some((n) => n.type === "warning" && /HTTP 503/.test(n.message)),
+					JSON.stringify(picker.notices),
+				);
+				check(
+					"HTTP non-OK falls back to status report",
+					picker.notices.some((n) => /nano-gpt routing for z-ai\/glm-5\.3/.test(n.message)),
+					JSON.stringify(picker.notices),
+				);
+				check("HTTP non-OK opens no picker dialog", picker.selectCalls.length === 0, JSON.stringify(picker.selectCalls));
+			} finally {
+				restoreHttp();
+			}
+
+			const restoreThrow = stubFetch(() => {
+				throw new Error("network down");
+			});
+			try {
+				const picker = makePickerContext(model, []);
+				let threw = false;
+				try {
+					await run("", picker.ctx);
+				} catch {
+					threw = true;
+				}
+				check(
+					"network throw absorbed with informative notice",
+					!threw && picker.notices.some((n) => n.type === "warning" && /network down/.test(n.message)),
+					JSON.stringify(picker.notices),
+				);
+			} finally {
+				restoreThrow();
+			}
+
+			const restoreMalformed = stubFetch(
+				() => new Response("not json at all", { status: 200, headers: { "content-type": "application/json" } }),
+			);
+			try {
+				const picker = makePickerContext(model, []);
+				let threw = false;
+				try {
+					await run("", picker.ctx);
+				} catch {
+					threw = true;
+				}
+				check(
+					"malformed JSON absorbed with informative notice",
+					!threw && picker.notices.some((n) => n.type === "warning" && /malformed JSON/.test(n.message)),
+					JSON.stringify(picker.notices),
+				);
+			} finally {
+				restoreMalformed();
+			}
+
+			const restoreShape = stubFetch(() => jsonResponse({ supportsProviderSelection: true }));
+			try {
+				const picker = makePickerContext(model, []);
+				let threw = false;
+				try {
+					await run("", picker.ctx);
+				} catch {
+					threw = true;
+				}
+				check(
+					"unexpected payload shape absorbed with informative notice",
+					!threw && picker.notices.some((n) => n.type === "warning" && /unexpected response shape/.test(n.message)),
+					JSON.stringify(picker.notices),
+				);
+			} finally {
+				restoreShape();
+			}
+
+			const originalFetch = globalThis.fetch;
+			globalThis.fetch = ((_input: any, init: any) =>
+				new Promise((_resolve, reject) => {
+					init?.signal?.addEventListener("abort", () => reject(new Error("aborted by signal")));
+				})) as typeof fetch;
+			let timeoutResult: any;
+			let timeoutThrew = false;
+			try {
+				timeoutResult = await discoverProviders("z-ai/glm-5.3", { timeoutMs: 5 });
+			} catch {
+				timeoutThrew = true;
+			} finally {
+				globalThis.fetch = originalFetch;
+			}
+			check(
+				"discovery timeout absorbed as an error result",
+				!timeoutThrew && timeoutResult?.ok === false && /timed out|aborted/i.test(timeoutResult.error),
+				JSON.stringify(timeoutResult),
+			);
+
+			const restoreSelectThrow = stubFetch(() => jsonResponse(DISCOVERY_PAYLOAD));
+			try {
+				const picker = makePickerContext(model, [], { selectThrows: true });
+				let threw = false;
+				try {
+					await run("", picker.ctx);
+				} catch {
+					threw = true;
+				}
+				check("select dialog error absorbed", !threw, JSON.stringify(picker.notices));
+			} finally {
+				restoreSelectThrow();
+			}
+		},
+	);
+}
+
+// Discovery never runs at registration, in lifecycle handlers, or in refreshModels.
+{
+	const file = routingFile("picker-no-fetch");
+	writeFileSync(file, JSON.stringify({}), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const restore = stubFetch(() => {
+				throw new Error("fetch should not be called");
+			});
+			try {
+				const ext = createExtension();
+				check("factory registration makes no discovery request", fetchCalls.length === 0, JSON.stringify(fetchCalls));
+				const provider = ext.providers.find((p) => p.name === "nano-gpt")?.config;
+				await provider.refreshModels(makeContext({ allowNetwork: false, stored: undefined }));
+				check("offline refreshModels makes no request", fetchCalls.length === 0, JSON.stringify(fetchCalls));
+
+				const start = eventHandler(ext, "session_start") as any;
+				const select = eventHandler(ext, "model_select") as any;
+				const shutdown = eventHandler(ext, "session_shutdown") as any;
+				const badge = makeBadgeContext({ provider: "nano-gpt", id: "z-ai/glm-5.3" });
+				await start({ type: "session_start" }, badge.ctx);
+				await select({ type: "model_select" }, badge.ctx);
+				await shutdown({ type: "session_shutdown" }, badge.ctx);
+				check("lifecycle handlers make no discovery request", fetchCalls.length === 0, JSON.stringify(fetchCalls));
+
+				const run = commandHandler(ext);
+				const active = makePickerContext(
+					{ provider: "nano-gpt", id: "z-ai/glm-5.3", maxTokens: 65_536 },
+					[],
+				);
+				await run("use provider-alpha", active.ctx);
+				await run("status", active.ctx);
+				await run("sort price", active.ctx);
+				await run("caching on", active.ctx);
+				await run("clear", active.ctx);
+				const completions = ext.command("nano-gpt")?.options?.getArgumentCompletions as any;
+				await completions?.("");
+				check(
+					"direct subcommands and completions make no discovery request",
+					fetchCalls.length === 0,
+					JSON.stringify(fetchCalls),
+				);
+			} finally {
+				restore();
+			}
+
+			const restoreCatalog = stubFetch(() => jsonResponse(CATALOG));
+			try {
+				const ext = createExtension();
+				const provider = ext.providers.find((p) => p.name === "nano-gpt")?.config;
+				await provider.refreshModels(
+					makeContext({ force: true, credential: { type: "api_key", key: "sk-stored" } }),
+				);
+				check(
+					"refreshModels only calls the catalog endpoint",
+					fetchCalls.length === 1 &&
+						fetchCalls[0]?.url.startsWith("https://api.nano-gpt.com/api/v1/models") &&
+						!fetchCalls.some((c) => c.url.includes("/providers")),
+					JSON.stringify(fetchCalls.map((c) => c.url)),
+				);
+			} finally {
+				restoreCatalog();
+			}
 		},
 	);
 }
