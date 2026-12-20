@@ -401,8 +401,8 @@ export function persistConfig(file: string, config: RoutingConfig): Promise<bool
 }
 
 const SOURCE_LABELS: Record<RoutingSource, string> = {
-	model: "persisted config per-model",
-	config: "persisted config global",
+	model: "per-model override",
+	config: "global persisted",
 	env: "env default",
 };
 
@@ -437,14 +437,28 @@ export function resolveEffectiveRouting(
 }
 
 /**
- * Wire fields for `before_provider_request`. Ticket #10 emits only a hard
- * provider pin (`provider: { only: [id] }`); sort/caching emission lands in #11.
+ * Wire fields for `before_provider_request`.
+ *
+ * A provider pin wins outright: only `provider.only` is emitted, so conflicting
+ * routing controls never reach NanoGPT together. Otherwise `provider.sort`
+ * (emitted verbatim, including `auto`/`none`/`default`, which suppress
+ * NanoGPT's web-saved preferences) composes with prompt-cache routing: `on`
+ * sends `caching: true`, `sticky` adds `stickyProvider: true`, `off` omits both.
  */
 export function requestRoutingOverrides(routing: EffectiveRouting): RequestRoutingOverrides {
 	if (routing.pin !== undefined) {
 		return { provider: { only: [routing.pin.value] } };
 	}
-	return {};
+	const overrides: RequestRoutingOverrides = {};
+	if (routing.sort !== undefined) overrides.provider = { sort: routing.sort.value };
+	const caching = routing.caching?.value ?? "off";
+	if (caching === "on") {
+		overrides.caching = true;
+	} else if (caching === "sticky") {
+		overrides.caching = true;
+		overrides.stickyProvider = true;
+	}
+	return overrides;
 }
 
 function formatResolved<T>(setting: ResolvedSetting<T> | undefined): string {
@@ -485,18 +499,18 @@ export function formatRoutingStatus(
 	lines.push(
 		`  sort: ${
 			config.sort !== undefined
-				? `${config.sort} (persisted config)`
+				? `${config.sort} (${SOURCE_LABELS.config})`
 				: envSort !== undefined
-					? `${envSort} (env default NANOGPT_PROVIDER_SORT)`
+					? `${envSort} (${SOURCE_LABELS.env} NANOGPT_PROVIDER_SORT)`
 					: "unset (default)"
 		}`,
 	);
 	lines.push(
 		`  caching: ${
 			config.caching !== undefined
-				? `${config.caching} (persisted config)`
+				? `${config.caching} (${SOURCE_LABELS.config})`
 				: envCaching !== undefined
-					? `${envCaching} (env default NANOGPT_PROVIDER_CACHING)`
+					? `${envCaching} (${SOURCE_LABELS.env} NANOGPT_PROVIDER_CACHING)`
 					: "unset (default)"
 		}`,
 	);
@@ -508,27 +522,84 @@ export interface ArgumentCompletion {
 	label: string;
 }
 
-const ROOT_SUBCOMMANDS = ["use", "status", "clear"] as const;
+const ROOT_SUBCOMMANDS = ["use", "sort", "caching", "status", "clear"] as const;
 
-/** Argument completions for `/nano-gpt` (extended with sort/caching in #11). */
+const SORT_COMPLETIONS: readonly string[] = [...PROVIDER_SORT_VALUES, "clear"];
+const CACHING_COMPLETIONS: readonly string[] = [...CACHING_MODE_VALUES, "clear"];
+
+function completeTokens(
+	prefix: string,
+	candidates: readonly string[],
+	base: string[],
+): ArgumentCompletion[] | null {
+	const needle = prefix.toLowerCase();
+	const matches = candidates.filter((candidate) => candidate.startsWith(needle));
+	if (matches.length === 0) return null;
+	return matches.map((candidate) => {
+		const value = [...base, candidate].join(" ");
+		return { value, label: value };
+	});
+}
+
+/** Argument completions for `/nano-gpt`: subcommands, values, and flags. */
 export function nanoGptArgumentCompletions(argumentPrefix: string): ArgumentCompletion[] | null {
 	const raw = String(argumentPrefix ?? "").trimStart();
 	const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(raw);
-	if (!match) {
-		return ROOT_SUBCOMMANDS.map((sub) => ({ value: sub, label: sub }));
-	}
+	if (!match) return completeTokens("", ROOT_SUBCOMMANDS, []);
 	const first = match[1].toLowerCase();
 	const hasRest = match[2] !== undefined;
-	const rest = (match[2] ?? "").trim().toLowerCase();
-	if (!hasRest) {
-		const matches = ROOT_SUBCOMMANDS.filter((sub) => sub.startsWith(first));
-		return matches.length > 0 ? matches.map((sub) => ({ value: sub, label: sub })) : null;
+	if (!hasRest) return completeTokens(first, ROOT_SUBCOMMANDS, []);
+
+	// Split the remainder into already-typed tokens plus the token being edited;
+	// a trailing space means a fresh (empty) token is being typed.
+	const restRaw = match[2] ?? "";
+	const endsWithSpace = /\s$/.test(restRaw);
+	const tokens = restRaw.trim() === "" ? [] : restRaw.trim().split(/\s+/);
+	const active = endsWithSpace ? "" : (tokens.pop() ?? "");
+
+	if (first === "clear") return completeTokens(active, ["all"], ["clear", ...tokens]);
+	if (first === "sort") {
+		if (tokens.length === 0) return completeTokens(active, [...SORT_COMPLETIONS, "--model"], ["sort"]);
+		if (tokens.length === 1 && tokens[0].toLowerCase() === "--model") {
+			return completeTokens(active, SORT_COMPLETIONS, ["sort", "--model"]);
+		}
+		return null;
 	}
-	if (first === "clear") {
-		const matches = ["all"].filter((value) => value.startsWith(rest));
-		return matches.length > 0 ? matches.map((value) => ({ value: `clear ${value}`, label: `clear ${value}` })) : null;
+	if (first === "caching") {
+		if (tokens.length === 0) return completeTokens(active, [...CACHING_COMPLETIONS, "--global"], ["caching"]);
+		if (tokens.length === 1 && tokens[0].toLowerCase() === "--global") {
+			return completeTokens(active, CACHING_COMPLETIONS, ["caching", "--global"]);
+		}
+		return null;
 	}
 	return null;
+}
+
+/** Split command arguments into `--flag` tokens and the remaining value words. */
+function parseRoutingArgs(rest: string): { flags: Set<string>; value: string } {
+	const flags = new Set<string>();
+	const words: string[] = [];
+	for (const token of rest.split(/\s+/).filter((part) => part.length > 0)) {
+		const lower = token.toLowerCase();
+		if (lower === "--model" || lower === "--global") flags.add(lower);
+		else words.push(token);
+	}
+	return { flags, value: words.join(" ") };
+}
+
+const PAYG_NOTICE =
+	"Explicit sorting bypasses NanoGPT subscription coverage and bills Pay-As-You-Go (PAYG) with NanoGPT's provider-selection markup (normally 5%).";
+const CACHING_WARNING =
+	"Warning: NanoGPT fails requests when caching: true is sent to a model with no cache-capable provider.";
+
+function isRankingSort(sort: ProviderSort): boolean {
+	return sort === "speed" || sort === "throughput" || sort === "latency" || sort === "price";
+}
+
+function describeCaching(mode: CachingMode): string {
+	if (mode === "on") return "sends caching: true";
+	if (mode === "sticky") return "sends caching: true and stickyProvider: true";
+	return "omits caching and stickyProvider";
 }
 
 export default function (pi: ExtensionAPI) {
@@ -610,6 +681,228 @@ export default function (pi: ExtensionAPI) {
 		refreshBadge();
 	}
 
+	async function showRouting(ctx: ExtensionCommandContext): Promise<void> {
+		const model = ctx?.model;
+		const text = formatRoutingStatus(
+			model ? { provider: model.provider, id: model.id } : undefined,
+			config,
+			process.env,
+		);
+		notify(ctx, text, "info");
+	}
+
+	function persistFailed(ctx: ExtensionCommandContext, what: string): void {
+		notify(ctx, `Could not save ${what} — configuration file is unwritable.`, "error");
+	}
+
+	/** Build the next config with one model entry patched, pruning empty entries. */
+	function withModelEntry(
+		modelId: string,
+		patch: (entry: ModelOverride) => ModelOverride,
+	): RoutingConfig {
+		const models = { ...(config.models ?? {}) };
+		const patched = patch({ ...(models[modelId] ?? {}) });
+		if (Object.keys(patched).length === 0) delete models[modelId];
+		else models[modelId] = patched;
+		return sanitizeConfig({ ...config, models });
+	}
+
+	function requireModelId(ctx: ExtensionCommandContext, action: string): string | undefined {
+		const modelId = activeNanoGptModel(ctx)?.id;
+		if (modelId === undefined) {
+			const provider = ctx?.model?.provider;
+			notify(
+				ctx,
+				provider === undefined
+					? `No active model — switch to a nano-gpt model before ${action}.`
+					: `Active model provider is "${provider}", not nano-gpt — cannot ${action}.`,
+				"warning",
+			);
+		}
+		return modelId;
+	}
+
+	async function handleSort(rest: string, ctx: ExtensionCommandContext): Promise<void> {
+		const { flags, value } = parseRoutingArgs(rest);
+		const perModel = flags.has("--model");
+		const lower = value.trim().toLowerCase();
+		// Show current routing when no value is supplied.
+		if (lower === "") {
+			if (perModel && activeNanoGptModel(ctx) === undefined) {
+				requireModelId(ctx, "showing its sort override");
+				return;
+			}
+			await showRouting(ctx);
+			return;
+		}
+		if (perModel) {
+			const modelId = requireModelId(ctx, "setting its sort override");
+			if (modelId === undefined) return;
+			if (lower === "clear") {
+				const saved = await commitConfig(withModelEntry(modelId, ({ sort: _sort, ...keep }) => keep));
+				if (!saved) {
+					persistFailed(ctx, `cleared sort override for ${modelId}`);
+					return;
+				}
+				notify(
+					ctx,
+					`Cleared provider.sort override for nano-gpt model ${modelId} — falls back to the global persisted sort, then env default NANOGPT_PROVIDER_SORT, or unset.`,
+					"info",
+				);
+				refreshBadge();
+				return;
+			}
+			const sort = normalizeProviderSort(value);
+			if (sort === undefined) {
+				notify(
+					ctx,
+					`Invalid provider.sort value "${value.trim()}" — use one of ${PROVIDER_SORT_VALUES.join(", ")} or clear.`,
+					"warning",
+				);
+				return;
+			}
+			const saved = await commitConfig(withModelEntry(modelId, (entry) => ({ ...entry, sort })));
+			if (!saved) {
+				persistFailed(ctx, `provider.sort "${sort}" for ${modelId}`);
+				return;
+			}
+			if (isRankingSort(sort)) {
+				notify(
+					ctx,
+					`Set provider.sort for nano-gpt model ${modelId} to "${sort}". ${PAYG_NOTICE}`,
+					"warning",
+				);
+			} else {
+				notify(
+					ctx,
+					`Set provider.sort for nano-gpt model ${modelId} to "${sort}" (sent verbatim, suppressing NanoGPT web-saved preferences).`,
+					"info",
+				);
+			}
+			refreshBadge();
+			return;
+		}
+		if (lower === "clear") {
+			const { sort: _sort, ...restConfig } = config;
+			const saved = await commitConfig(sanitizeConfig(restConfig));
+			if (!saved) {
+				persistFailed(ctx, "cleared global provider.sort");
+				return;
+			}
+			notify(
+				ctx,
+				"Cleared global provider.sort — falls back to env default NANOGPT_PROVIDER_SORT, or unset (omits provider on the wire).",
+				"info",
+			);
+			refreshBadge();
+			return;
+		}
+		const sort = normalizeProviderSort(value);
+		if (sort === undefined) {
+			notify(
+				ctx,
+				`Invalid provider.sort value "${value.trim()}" — use one of ${PROVIDER_SORT_VALUES.join(", ")} or clear.`,
+				"warning",
+			);
+			return;
+		}
+		const saved = await commitConfig(sanitizeConfig({ ...config, sort }));
+		if (!saved) {
+			persistFailed(ctx, `global provider.sort "${sort}"`);
+			return;
+		}
+		if (isRankingSort(sort)) {
+			notify(ctx, `Set global provider.sort to "${sort}". ${PAYG_NOTICE}`, "warning");
+		} else {
+			notify(
+				ctx,
+				`Set global provider.sort to "${sort}" (sent verbatim, suppressing NanoGPT web-saved preferences).`,
+				"info",
+			);
+		}
+		refreshBadge();
+	}
+
+	async function handleCaching(rest: string, ctx: ExtensionCommandContext): Promise<void> {
+		const { flags, value } = parseRoutingArgs(rest);
+		const global = flags.has("--global");
+		const lower = value.trim().toLowerCase();
+		if (lower === "") {
+			if (!global && activeNanoGptModel(ctx) === undefined) {
+				requireModelId(ctx, "showing its caching override");
+				return;
+			}
+			await showRouting(ctx);
+			return;
+		}
+		const mode = lower === "clear" ? undefined : normalizeCachingMode(value);
+		if (lower !== "clear" && mode === undefined) {
+			notify(
+				ctx,
+				`Invalid caching mode "${value.trim()}" — use off, on, sticky, or clear.`,
+				"warning",
+			);
+			return;
+		}
+		if (global) {
+			if (mode === undefined) {
+				const { caching: _caching, ...restConfig } = config;
+				const saved = await commitConfig(sanitizeConfig(restConfig));
+				if (!saved) {
+					persistFailed(ctx, "cleared global caching");
+					return;
+				}
+				notify(
+					ctx,
+					"Cleared global prompt-cache routing — falls back to env default NANOGPT_PROVIDER_CACHING, or off.",
+					"info",
+				);
+				refreshBadge();
+				return;
+			}
+			const saved = await commitConfig(sanitizeConfig({ ...config, caching: mode }));
+			if (!saved) {
+				persistFailed(ctx, `global caching "${mode}"`);
+				return;
+			}
+			const summary = describeCaching(mode);
+			if (mode === "on" || mode === "sticky") {
+				notify(ctx, `Set global prompt-cache routing to "${mode}" (${summary}). ${CACHING_WARNING}`, "warning");
+			} else {
+				notify(ctx, `Set global prompt-cache routing to "off" (${summary}).`, "info");
+			}
+			refreshBadge();
+			return;
+		}
+		const modelId = requireModelId(ctx, "setting its caching override");
+		if (modelId === undefined) return;
+		if (mode === undefined) {
+			const saved = await commitConfig(withModelEntry(modelId, ({ caching: _caching, ...keep }) => keep));
+			if (!saved) {
+				persistFailed(ctx, `cleared caching override for ${modelId}`);
+				return;
+			}
+			notify(
+				ctx,
+				`Cleared prompt-cache routing override for nano-gpt model ${modelId} — falls back to the global persisted setting, then env default NANOGPT_PROVIDER_CACHING, or off.`,
+				"info",
+			);
+			refreshBadge();
+			return;
+		}
+		const saved = await commitConfig(withModelEntry(modelId, (entry) => ({ ...entry, caching: mode })));
+		if (!saved) {
+			persistFailed(ctx, `prompt-cache routing "${mode}" for ${modelId}`);
+			return;
+		}
+		notify(
+			ctx,
+			`Set prompt-cache routing for nano-gpt model ${modelId} to "${mode}" (${describeCaching(mode)}).`,
+			mode === "off" ? "info" : "warning",
+		);
+		refreshBadge();
+	}
+
 	async function handleClear(rest: string, ctx: ExtensionCommandContext): Promise<void> {
 		const target = rest.trim().toLowerCase();
 		if (target === "all") {
@@ -663,24 +956,22 @@ export default function (pi: ExtensionAPI) {
 			notify(ctx, "Usage: /nano-gpt status (takes no arguments).", "warning");
 			return;
 		}
-		const model = ctx?.model;
-		const text = formatRoutingStatus(
-			model ? { provider: model.provider, id: model.id } : undefined,
-			config,
-			process.env,
-		);
-		notify(ctx, text, "info");
+		await showRouting(ctx);
 	}
 
 	pi.registerCommand("nano-gpt", {
 		description:
-			"Inspect and control nano-gpt routing: /nano-gpt use <provider-id> | status | clear | clear all",
+			"Inspect and control nano-gpt routing: /nano-gpt use <provider-id> | sort [value|clear] [--model] | caching [off|on|sticky|clear] [--global] | status | clear [all]",
 		getArgumentCompletions: (argumentPrefix: string) => nanoGptArgumentCompletions(argumentPrefix),
 		handler: async (rawArgs, ctx) => {
 			currentCtx = ctx;
 			const raw = String(rawArgs ?? "").trim();
 			if (raw === "") {
-				notify(ctx, "nano-gpt routing: /nano-gpt use <provider-id> | status | clear | clear all", "info");
+				notify(
+					ctx,
+					"nano-gpt routing: /nano-gpt use <provider-id> | sort [value|clear] [--model] | caching [off|on|sticky|clear] [--global] | status | clear [all]",
+					"info",
+				);
 				return;
 			}
 			const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(raw);
@@ -689,6 +980,12 @@ export default function (pi: ExtensionAPI) {
 			switch (sub) {
 				case "use":
 					await handleUse(rest, ctx);
+					return;
+				case "sort":
+					await handleSort(rest, ctx);
+					return;
+				case "caching":
+					await handleCaching(rest, ctx);
 					return;
 				case "status":
 					await handleStatus(rest, ctx);
@@ -699,7 +996,7 @@ export default function (pi: ExtensionAPI) {
 				default:
 					notify(
 						ctx,
-						`Unknown /nano-gpt subcommand "${sub}" — use use <provider-id>, status, clear, or clear all.`,
+						`Unknown /nano-gpt subcommand "${sub}" — use use <provider-id>, sort, caching, status, or clear [all].`,
 						"warning",
 					);
 			}

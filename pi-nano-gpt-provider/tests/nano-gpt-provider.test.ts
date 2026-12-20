@@ -632,7 +632,23 @@ const routingFile = (name: string) => path.join(routingTempRoot, `${name}.json`)
 				{ type: "before_provider_request", payload: { model: "model-c", messages: [] } },
 				{ model: { provider: "nano-gpt", id: "model-c" } },
 			);
-			check("unpinned model omits all routing fields", envOnly === undefined, JSON.stringify(envOnly));
+			check(
+				"unpinned model receives env sort+caching",
+				JSON.stringify(envOnly?.provider) === '{"sort":"price"}' &&
+					envOnly?.caching === true &&
+					envOnly?.stickyProvider === true,
+				JSON.stringify(envOnly),
+			);
+			await withRoutingEnv(
+				{ NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+				async () => {
+					const plain = await before(
+						{ type: "before_provider_request", payload: { model: "model-c", messages: [] } },
+						{ model: { provider: "nano-gpt", id: "model-c" } },
+					);
+					check("unpinned model omits all routing fields when unset", plain === undefined, JSON.stringify(plain));
+				},
+			);
 
 			const resultB = await before(
 				{ type: "before_provider_request", payload: { model: "model-b", messages: [] } },
@@ -950,7 +966,11 @@ const routingFile = (name: string) => path.join(routingTempRoot, `${name}.json`)
 				{ type: "before_provider_request", payload: { model: "model-b", messages: [] } },
 				{ model: { provider: "nano-gpt", id: "model-b" } },
 			);
-			check("empty provider entry pruned", b === undefined, JSON.stringify(b));
+			check(
+				"empty provider entry pruned (no pin, global sort only)",
+				b?.provider?.only === undefined && JSON.stringify(b?.provider) === '{"sort":"price"}',
+				JSON.stringify(b),
+			);
 			const d = await before(
 				{ type: "before_provider_request", payload: { model: "model-d", messages: [] } },
 				{ model: { provider: "nano-gpt", id: "model-d" } },
@@ -1000,6 +1020,448 @@ const routingFile = (name: string) => path.join(routingTempRoot, `${name}.json`)
 			);
 		},
 	);
+}
+
+// --- 6. provider.sort and prompt-cache routing (#11) -------------------------
+console.log("\n== provider.sort and prompt-cache routing ==");
+
+const ALL_SORT_VALUES = ["speed", "throughput", "latency", "price", "auto", "none", "default"] as const;
+
+function makeExtension(file: string) {
+	writeFileSync(file, JSON.stringify({}), "utf8");
+	return createExtension();
+}
+
+async function wireFor(ext: ReturnType<typeof createExtension>, modelId: string) {
+	const before = eventHandler(ext, "before_provider_request") as (event: any, ctx: any) => any;
+	return await before(
+		{ type: "before_provider_request", payload: { model: modelId, messages: [] } },
+		{ model: { provider: "nano-gpt", id: modelId } },
+	);
+}
+
+// All seven sort values round-trip verbatim on the wire; unset omits `provider`.
+{
+	const file = routingFile("sort-values");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const run = commandHandler(ext);
+			const ctx = makeCommandContext({ provider: "nano-gpt", id: "model-sort" });
+			for (const sort of ALL_SORT_VALUES) {
+				await run(`sort ${sort}`, ctx.ctx);
+				const result = await wireFor(ext, "model-sort");
+				check(
+					`sort ${sort} emitted verbatim on wire`,
+					JSON.stringify(result?.provider) === JSON.stringify({ sort }) &&
+						result?.caching === undefined &&
+						result?.stickyProvider === undefined,
+					JSON.stringify(result),
+				);
+			}
+			await run("sort clear", ctx.ctx);
+			const cleared = await wireFor(ext, "model-sort");
+			check("sort clear omits provider field entirely", cleared === undefined, JSON.stringify(cleared));
+			check("sort clear removes persisted global sort", readJsonIfAny(file)?.sort === undefined, JSON.stringify(readJsonIfAny(file)));
+		},
+	);
+}
+
+// /nano-gpt sort: global + per-model, notices, precedence, invalids.
+{
+	const file = routingFile("sort-commands");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = makeExtension(file);
+			const run = commandHandler(ext);
+			const active = makeCommandContext({ provider: "nano-gpt", id: "model-s" });
+
+			await run("sort price", active.ctx);
+			check("global sort persisted", readJsonIfAny(file)?.sort === "price", JSON.stringify(readJsonIfAny(file)));
+			check(
+				"ranking sort warns about PAYG subscription bypass",
+				active.notices.some((n) => n.type === "warning" && /PAYG/i.test(n.message) && /subscription/i.test(n.message)),
+				JSON.stringify(active.notices),
+			);
+			check(
+				"ranking sort warns about provider-selection markup",
+				active.notices.some((n) => /5%/.test(n.message) && /markup/i.test(n.message)),
+				JSON.stringify(active.notices),
+			);
+
+			await run("sort --model latency", active.ctx);
+			check(
+				"per-model sort persisted without touching global",
+				readJsonIfAny(file)?.models?.["model-s"]?.sort === "latency" && readJsonIfAny(file)?.sort === "price",
+				JSON.stringify(readJsonIfAny(file)),
+			);
+			const perModelWire = await wireFor(ext, "model-s");
+			check(
+				"per-model sort beats global persisted sort",
+				JSON.stringify(perModelWire?.provider) === '{"sort":"latency"}',
+				JSON.stringify(perModelWire),
+			);
+			const otherWire = await wireFor(ext, "model-other");
+			check(
+				"other models keep the global persisted sort",
+				JSON.stringify(otherWire?.provider) === '{"sort":"price"}',
+				JSON.stringify(otherWire),
+			);
+
+			active.notices.length = 0;
+			await run("sort auto", active.ctx);
+			check("auto sort does not warn PAYG", !active.notices.some((n) => /PAYG/i.test(n.message)), JSON.stringify(active.notices));
+			await run("sort --model clear", active.ctx);
+			check(
+				"per-model sort clear reverts to global sort",
+				readJsonIfAny(file)?.models?.["model-s"] === undefined && readJsonIfAny(file)?.sort === "auto",
+				JSON.stringify(readJsonIfAny(file)),
+			);
+			const revertedWire = await wireFor(ext, "model-s");
+			check(
+				"cleared per-model sort falls back to global on wire",
+				JSON.stringify(revertedWire?.provider) === '{"sort":"auto"}',
+				JSON.stringify(revertedWire),
+			);
+
+			active.notices.length = 0;
+			await run("sort bogus", active.ctx);
+			check("invalid sort warns cleanly", active.notices.some((n) => n.type === "warning"), JSON.stringify(active.notices));
+			check("invalid sort does not write", readJsonIfAny(file)?.sort === "auto", JSON.stringify(readJsonIfAny(file)));
+
+			const foreign = makeCommandContext({ provider: "openai", id: "gpt-5" });
+			await run("sort --model price", foreign.ctx);
+			check(
+				"per-model sort on non-nano-gpt model warns cleanly",
+				foreign.notices.some((n) => n.type === "warning"),
+				JSON.stringify(foreign.notices),
+			);
+			check("per-model sort on non-nano-gpt model writes nothing", readJsonIfAny(file)?.models === undefined, JSON.stringify(readJsonIfAny(file)));
+
+			active.notices.length = 0;
+			await run("sort", active.ctx);
+			check("bare sort reports current routing", /sort:/i.test(active.notices[0]?.message ?? ""), JSON.stringify(active.notices));
+
+			// Clearing the persisted global sort reverts to the env default, then unset.
+			await withRoutingEnv({ NANOGPT_PROVIDER_SORT: "throughput" }, async () => {
+				active.notices.length = 0;
+				await run("sort clear", active.ctx);
+				check(
+					"global sort clear reverts to env default",
+					readJsonIfAny(file)?.sort === undefined && active.notices.some((n) => /env default/i.test(n.message)),
+					JSON.stringify(active.notices),
+				);
+				const envWire = await wireFor(ext, "model-s");
+				check(
+					"env default sort applies on wire after clear",
+					JSON.stringify(envWire?.provider) === '{"sort":"throughput"}',
+					JSON.stringify(envWire),
+				);
+			});
+			const unsetWire = await wireFor(ext, "model-s");
+			check("sort omitted after clear with no env default", unsetWire === undefined, JSON.stringify(unsetWire));
+		},
+	);
+}
+
+// /nano-gpt caching: per-model/global modes, aliases, precedence, warnings.
+{
+	const file = routingFile("caching-commands");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = makeExtension(file);
+			const run = commandHandler(ext);
+			const active = makeCommandContext({ provider: "nano-gpt", id: "model-c" });
+
+			await run("caching on", active.ctx);
+			check("per-model caching on persisted", readJsonIfAny(file)?.models?.["model-c"]?.caching === "on", JSON.stringify(readJsonIfAny(file)));
+			const onWire = await wireFor(ext, "model-c");
+			check(
+				"caching on sends top-level caching true only",
+				onWire?.caching === true && onWire?.stickyProvider === undefined && onWire?.provider === undefined,
+				JSON.stringify(onWire),
+			);
+
+			await run("caching sticky", active.ctx);
+			const stickyWire = await wireFor(ext, "model-c");
+			check(
+				"caching sticky sends caching and stickyProvider",
+				stickyWire?.caching === true && stickyWire?.stickyProvider === true,
+				JSON.stringify(stickyWire),
+			);
+
+			await run("caching off", active.ctx);
+			const offWire = await wireFor(ext, "model-c");
+			check(
+				"caching off omits caching and stickyProvider",
+				offWire?.caching === undefined && offWire?.stickyProvider === undefined,
+				JSON.stringify(offWire),
+			);
+
+			// Global caching, including the cache-capable-provider warning.
+			active.notices.length = 0;
+			await run("caching --global on", active.ctx);
+			check("global caching persisted", readJsonIfAny(file)?.caching === "on", JSON.stringify(readJsonIfAny(file)));
+			check(
+				"enabling global caching warns about cache-capable providers",
+				active.notices.some((n) => n.type === "warning" && /cache-capable/i.test(n.message) && /caching: true/i.test(n.message)),
+				JSON.stringify(active.notices),
+			);
+			const otherWire = await wireFor(ext, "model-other");
+			check("global caching applies to unconfigured models", otherWire?.caching === true, JSON.stringify(otherWire));
+			const modelOffWire = await wireFor(ext, "model-c");
+			check(
+				"per-model caching off beats global caching on",
+				modelOffWire?.caching === undefined && modelOffWire?.stickyProvider === undefined,
+				JSON.stringify(modelOffWire),
+			);
+
+			await run("caching --global sticky", active.ctx);
+			const globalStickyWire = await wireFor(ext, "model-other");
+			check(
+				"global sticky caching emits both fields",
+				globalStickyWire?.caching === true && globalStickyWire?.stickyProvider === true,
+				JSON.stringify(globalStickyWire),
+			);
+
+			active.notices.length = 0;
+			await run("caching --global clear", active.ctx);
+			check("global caching clear removes persisted value", readJsonIfAny(file)?.caching === undefined, JSON.stringify(readJsonIfAny(file)));
+			check("global caching clear notifies", /clear/i.test(active.notices[0]?.message ?? ""), JSON.stringify(active.notices));
+			const clearedWire = await wireFor(ext, "model-other");
+			check("cleared global caching omits caching on wire", clearedWire === undefined, JSON.stringify(clearedWire));
+
+			active.notices.length = 0;
+			await run("caching bogus", active.ctx);
+			check("invalid caching mode warns cleanly", active.notices.some((n) => n.type === "warning"), JSON.stringify(active.notices));
+			check("invalid caching mode does not write", readJsonIfAny(file)?.caching === undefined, JSON.stringify(readJsonIfAny(file)));
+
+			active.notices.length = 0;
+			await run("caching clear", active.ctx);
+			check(
+				"per-model caching clear removes only the caching override",
+				readJsonIfAny(file)?.models?.["model-c"] === undefined && readJsonIfAny(file)?.sort === undefined,
+				JSON.stringify(readJsonIfAny(file)),
+			);
+
+			const foreign = makeCommandContext({ provider: "openai", id: "gpt-5" });
+			await run("caching on", foreign.ctx);
+			check(
+				"per-model caching on non-nano-gpt model warns cleanly",
+				foreign.notices.some((n) => n.type === "warning"),
+				JSON.stringify(foreign.notices),
+			);
+			check(
+				"per-model caching on non-nano-gpt model writes nothing",
+				readJsonIfAny(file)?.models === undefined,
+				JSON.stringify(readJsonIfAny(file)),
+			);
+
+			active.notices.length = 0;
+			await run("caching", active.ctx);
+			check("bare caching reports current routing", /caching:/i.test(active.notices[0]?.message ?? ""), JSON.stringify(active.notices));
+
+			// Env defaults + aliases apply when no persisted caching exists.
+			await withRoutingEnv({ NANOGPT_PROVIDER_CACHING: "true" }, async () => {
+				const envWire = await wireFor(ext, "model-c");
+				check(
+					"env caching true alias sends caching true",
+					envWire?.caching === true && envWire?.stickyProvider === undefined,
+					JSON.stringify(envWire),
+				);
+			});
+			await withRoutingEnv({ NANOGPT_PROVIDER_CACHING: "false" }, async () => {
+				const envWire = await wireFor(ext, "model-c");
+				check("env caching false alias omits caching", envWire === undefined, JSON.stringify(envWire));
+			});
+			await withRoutingEnv({ NANOGPT_PROVIDER_CACHING: " Sticky " }, async () => {
+				const envWire = await wireFor(ext, "model-c");
+				check(
+					"env caching sticky alias normalized",
+					envWire?.caching === true && envWire?.stickyProvider === true,
+					JSON.stringify(envWire),
+				);
+			});
+		},
+	);
+}
+
+// Pin suppresses sort/caching; unpinned sort + caching compose on the wire.
+{
+	const file = routingFile("compose");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			sort: "speed",
+			caching: "on",
+			models: {
+				"model-pinned": { provider: "provider-pin", sort: "price", caching: "sticky" },
+				"model-composed": { sort: "latency", caching: "sticky" },
+			},
+		}),
+		"utf8",
+	);
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: "throughput", NANOGPT_PROVIDER_CACHING: "sticky" },
+		async () => {
+		const ext = createExtension();
+		const pinned = await wireFor(ext, "model-pinned");
+		check(
+			"pin suppresses per-model and global sort/caching",
+			JSON.stringify(pinned?.provider) === '{"only":["provider-pin"]}' &&
+				pinned?.caching === undefined &&
+				pinned?.stickyProvider === undefined,
+			JSON.stringify(pinned),
+		);
+		const composed = await wireFor(ext, "model-composed");
+		check(
+			"per-model sort composes with per-model sticky caching",
+			JSON.stringify(composed?.provider) === '{"sort":"latency"}' &&
+				composed?.caching === true &&
+				composed?.stickyProvider === true,
+			JSON.stringify(composed),
+		);
+		const globalWire = await wireFor(ext, "model-plain");
+		check(
+			"global sort and caching compose on wire",
+			JSON.stringify(globalWire?.provider) === '{"sort":"speed"}' &&
+				globalWire?.caching === true &&
+				globalWire?.stickyProvider === undefined,
+			JSON.stringify(globalWire),
+		);
+		const run = commandHandler(ext);
+		const status = makeCommandContext({ provider: "nano-gpt", id: "model-composed" });
+		await run("status", status.ctx);
+		const text = status.notices[0]?.message ?? "";
+		check("status reports per-model override origin", /per-model override/i.test(text), text);
+		check("status reports global persisted origin", /global persisted/i.test(text), text);
+	},
+	);
+}
+
+// /nano-gpt clear removes pin + per-model sort + per-model caching together.
+{
+	const file = routingFile("clear-full");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			sort: "speed",
+			caching: "on",
+			models: {
+				"model-full": { provider: "provider-x", sort: "auto", caching: "sticky" },
+				"model-keep": { provider: "provider-y" },
+			},
+		}),
+		"utf8",
+	);
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+		const ext = createExtension();
+		const run = commandHandler(ext);
+		const active = makeCommandContext({ provider: "nano-gpt", id: "model-full" });
+		await run("clear", active.ctx);
+		const saved = readJsonIfAny(file);
+		check("clear removes pin+sort+caching for active model", saved?.models?.["model-full"] === undefined, JSON.stringify(saved));
+		check(
+			"clear keeps other models and global defaults",
+			saved?.models?.["model-keep"]?.provider === "provider-y" && saved?.sort === "speed" && saved?.caching === "on",
+			JSON.stringify(saved),
+		);
+		const wire = await wireFor(ext, "model-full");
+		check(
+			"cleared model falls back to global routing",
+			JSON.stringify(wire?.provider) === '{"sort":"speed"}' && wire?.caching === true,
+			JSON.stringify(wire),
+		);
+	},
+	);
+}
+
+// Completions for sort/caching subcommands, values, and flags.
+{
+	const ext = createExtension();
+	const completions = (ext.command("nano-gpt")?.options?.getArgumentCompletions ?? (() => null)) as (
+		prefix: string,
+	) => Promise<Array<{ value: string }> | null> | Array<{ value: string }> | null;
+	const values = async (prefix: string) => {
+		const list = await completions(prefix);
+		return Array.isArray(list) ? list.map((item) => item.value) : null;
+	};
+	const top = await values("");
+	check(
+		"completions include sort and caching subcommands",
+		top !== null && ["use", "sort", "caching", "status", "clear"].every((s) => top.includes(s)),
+		JSON.stringify(top),
+	);
+	const sortPartial = await values("so");
+	check(
+		"completions prefix-filter sort",
+		sortPartial !== null && sortPartial.length === 1 && sortPartial[0] === "sort",
+		JSON.stringify(sortPartial),
+	);
+	const cachingPartial = await values("ca");
+	check(
+		"completions prefix-filter caching",
+		cachingPartial !== null && cachingPartial.length === 1 && cachingPartial[0] === "caching",
+		JSON.stringify(cachingPartial),
+	);
+	const sortValues = await values("sort ");
+	check(
+		"completions offer all seven sort values, clear, and --model",
+		sortValues !== null &&
+			ALL_SORT_VALUES.every((v) => sortValues.includes(`sort ${v}`)) &&
+			sortValues.includes("sort clear") &&
+			sortValues.includes("sort --model"),
+		JSON.stringify(sortValues),
+	);
+	const sortFiltered = await values("sort p");
+	check(
+		"completions filter sort values",
+		sortFiltered !== null && sortFiltered.length === 1 && sortFiltered[0] === "sort price",
+		JSON.stringify(sortFiltered),
+	);
+	const sortFlag = await values("sort --m");
+	check(
+		"completions offer --model flag",
+		sortFlag !== null && sortFlag.length === 1 && sortFlag[0] === "sort --model",
+		JSON.stringify(sortFlag),
+	);
+	const sortModelValues = await values("sort --model ");
+	check(
+		"completions offer per-model sort values and clear",
+		sortModelValues !== null &&
+			ALL_SORT_VALUES.every((v) => sortModelValues.includes(`sort --model ${v}`)) &&
+			sortModelValues.includes("sort --model clear"),
+		JSON.stringify(sortModelValues),
+	);
+	const cachingValues = await values("caching ");
+	check(
+		"completions offer caching modes, clear, and --global",
+		cachingValues !== null &&
+			["off", "on", "sticky"].every((m) => cachingValues.includes(`caching ${m}`)) &&
+			cachingValues.includes("caching clear") &&
+			cachingValues.includes("caching --global"),
+		JSON.stringify(cachingValues),
+	);
+	const cachingFlag = await values("caching --g");
+	check(
+		"completions offer --global flag",
+		cachingFlag !== null && cachingFlag.length === 1 && cachingFlag[0] === "caching --global",
+		JSON.stringify(cachingFlag),
+	);
+	const cachingGlobalValues = await values("caching --global ");
+	check(
+		"completions offer global caching modes and clear",
+		cachingGlobalValues !== null &&
+			["off", "on", "sticky", "clear"].every((m) => cachingGlobalValues.includes(`caching --global ${m}`)),
+		JSON.stringify(cachingGlobalValues),
+	);
+	check("completions return null for use arguments", (await values("use ")) === null);
+	check("completions return null for unknown subcommand args", (await values("sort --model speed extra")) === null);
 }
 
 rmSync(routingTempRoot, { recursive: true, force: true });
