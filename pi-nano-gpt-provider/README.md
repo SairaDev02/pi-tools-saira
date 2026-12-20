@@ -40,7 +40,9 @@ Once installed, `nano-gpt` appears alongside your other providers:
 
 ## Routing control (`/nano-gpt`)
 
-`/nano-gpt` with **no arguments** opens an interactive picker on the active `nano-gpt` model. In interactive UI mode it fetches `GET https://api.nano-gpt.com/api/models/<canonicalId>/providers` (with the full canonical model ID URL-encoded as one path segment, so `/` becomes `%2F`) on demand (never at startup and never during catalog refresh) and presents a `ctx.ui.select` menu:
+Switch to a `nano-gpt` model first (for example via `/models nano-gpt` or `/provider nano-gpt`). Because upstream providers are model-specific on NanoGPT, `/nano-gpt` only opens the provider picker when your active model belongs to `nano-gpt`; on any other Pi provider (or in non-interactive mode), it prints the routing status report instead.
+
+With a `nano-gpt` model active, `/nano-gpt` with **no arguments** fetches `GET https://api.nano-gpt.com/api/models/<canonicalId>/providers` (with the full canonical model ID URL-encoded as one path segment, so `/` becomes `%2F`) on demand (never at startup and never during catalog refresh) and presents a `ctx.ui.select` menu:
 
 - One row per **available** upstream provider, formatted with provider ID, live pricing (`effectivePricing` nested `effective_price` / `list_price`, else `pricing`; `inputPer1kTokens` / `outputPer1kTokens` scaled to per-1M, `{ prompt, completion, unit }`, or a scalar per-million number), prompt-caching support (`features.promptCaching` or `supportsPromptCaching`), recent throughput (TPS), recent latency (TTFT), quantization, and maximum output limit — the limit is shown only when it is lower than the active model's catalog `maxTokens`. Unavailable rows are excluded.
 - `Auto (clear pin)` — removes the current model's provider pin (keeping its sort/caching overrides).
