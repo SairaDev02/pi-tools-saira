@@ -500,9 +500,7 @@ export function formatRoutingStatus(
 	if (isNanoGpt) {
 		const routing = resolveEffectiveRouting(active.id, config, env);
 		lines.push(`nano-gpt routing for ${active.id}:`);
-		lines.push(
-			`  provider pin: ${routing.pin ? `${routing.pin.value} (${SOURCE_LABELS[routing.pin.source]})` : "unset"}`,
-		);
+		lines.push(`  provider pin: ${formatResolved(routing.pin)}`);
 		lines.push(`  sort: ${formatResolved(routing.sort)}`);
 		lines.push(`  caching: ${formatResolved(routing.caching)}`);
 	} else if (active?.provider !== undefined || active?.id !== undefined) {
@@ -606,10 +604,14 @@ function parseRoutingArgs(rest: string): { flags: Set<string>; value: string } {
 	return { flags, value: words.join(" ") };
 }
 
-const PAYG_NOTICE =
-	"Explicit sorting bypasses NanoGPT subscription coverage and bills Pay-As-You-Go (PAYG) with NanoGPT's provider-selection markup (normally 5%).";
+const PAYG_NOTICE = paygBillingNotice("sorting");
 const CACHING_WARNING =
 	"Warning: NanoGPT fails requests when caching: true is sent to a model with no cache-capable provider.";
+
+/** Shared PAYG billing caveat for explicit provider selection and active sorting. */
+function paygBillingNotice(action: string): string {
+	return `Explicit ${action} bypasses NanoGPT subscription coverage and bills Pay-As-You-Go (PAYG) with NanoGPT's provider-selection markup (normally 5%).`;
+}
 
 function isRankingSort(sort: ProviderSort): boolean {
 	return sort === "speed" || sort === "throughput" || sort === "latency" || sort === "price";
@@ -670,8 +672,16 @@ export function buildProvidersUrl(canonicalId: string): string {
 	return `${API_HOST}/api/models/${encoded}/providers`;
 }
 
-/** Parse a `{ prompt, completion, unit }` (or number) price into per-million rates. */
+function defaultTrueFlag(value: unknown): boolean {
+	return value === undefined || value === true;
+}
+
+/** Parse a `{ prompt, completion, unit }` or scalar number price into per-million rates. */
 function parsePricePair(value: unknown): ProviderPricePair | undefined {
+	if (typeof value === "number") {
+		const prompt = nonNegativeNumber(value);
+		return prompt === undefined ? undefined : { prompt };
+	}
 	if (!isRecord(value)) return undefined;
 	const unit = value.unit;
 	const prompt = nonNegativeNumber(perMillionTokens(value.prompt ?? value.input, unit));
@@ -681,13 +691,14 @@ function parsePricePair(value: unknown): ProviderPricePair | undefined {
 }
 
 /**
- * Defensively parse the providers endpoint payload. Returns undefined when the
- * payload is not a provider-selection document (`providers` must be an array).
+ * Defensively parse the providers endpoint payload. Returns undefined only
+ * when the payload is not an object; an absent, null, or non-array `providers`
+ * field is treated as an empty list so fixed-route models still produce a
+ * usable discovery document.
  */
 export function parseProviderDiscovery(payload: unknown): ProviderDiscovery | undefined {
 	if (!isRecord(payload)) return undefined;
-	const rawProviders = payload.providers;
-	if (!Array.isArray(rawProviders)) return undefined;
+	const rawProviders = Array.isArray(payload.providers) ? payload.providers : [];
 	const providers: DiscoveredProvider[] = [];
 	for (const raw of rawProviders) {
 		if (!isRecord(raw)) continue;
@@ -699,8 +710,8 @@ export function parseProviderDiscovery(payload: unknown): ProviderDiscovery | un
 				: undefined;
 		providers.push({
 			provider: raw.provider.trim(),
-			// Absent `available` is treated as available; only an explicit false hides a row.
-			available: raw.available !== false,
+			// Absent flags default true; explicit true/false win; malformed values fail closed.
+			available: defaultTrueFlag(raw.available),
 			pricing: parsePricePair(raw.effectivePricing) ?? parsePricePair(raw.pricing),
 			maxOutputTokens: positiveNumber(raw.maxOutputTokens),
 			quantization,
@@ -710,14 +721,14 @@ export function parseProviderDiscovery(payload: unknown): ProviderDiscovery | un
 		});
 	}
 	return {
-		// Absent flag means the model is selectable; fixed-route models say false explicitly.
-		supportsProviderSelection: payload.supportsProviderSelection !== false,
+		// Absent flag means selectable; false or malformed values mean fixed route.
+		supportsProviderSelection: defaultTrueFlag(payload.supportsProviderSelection),
 		defaultPrice: parsePricePair(payload.defaultPrice),
 		providers,
 	};
 }
 
-function formatRate(value: number): string {
+function formatNumber(value: number): string {
 	return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(4)));
 }
 
@@ -731,16 +742,16 @@ export function formatProviderOption(provider: DiscoveredProvider, catalogMaxTok
 	if (price !== undefined) {
 		const { prompt, completion } = price;
 		if (prompt !== undefined && completion !== undefined) {
-			parts.push(`$${formatRate(prompt)}/$${formatRate(completion)} per 1M`);
+			parts.push(`$${formatNumber(prompt)}/$${formatNumber(completion)} per 1M`);
 		} else if (prompt !== undefined) {
-			parts.push(`$${formatRate(prompt)} in per 1M`);
+			parts.push(`$${formatNumber(prompt)} in per 1M`);
 		} else if (completion !== undefined) {
-			parts.push(`$${formatRate(completion)} out per 1M`);
+			parts.push(`$${formatNumber(completion)} out per 1M`);
 		}
 	}
 	parts.push(`prompt-cache: ${provider.promptCaching ? "yes" : "no"}`);
-	if (provider.tps !== undefined) parts.push(`${formatRate(provider.tps)} tps`);
-	if (provider.ttftMs !== undefined) parts.push(`${formatRate(provider.ttftMs)} ms TTFT`);
+	if (provider.tps !== undefined) parts.push(`${formatNumber(provider.tps)} tps`);
+	if (provider.ttftMs !== undefined) parts.push(`${formatNumber(provider.ttftMs)} ms TTFT`);
 	if (provider.quantization !== undefined) parts.push(`quant ${provider.quantization}`);
 	if (
 		provider.maxOutputTokens !== undefined &&
@@ -899,7 +910,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		notify(
 			ctx,
-			`Pinned nano-gpt model ${modelId} to provider "${providerId}". Explicit provider selection bypasses NanoGPT subscription coverage and bills Pay-As-You-Go (PAYG) with NanoGPT's provider-selection markup (normally 5%).`,
+			`Pinned nano-gpt model ${modelId} to provider "${providerId}". ${paygBillingNotice("provider selection")}`,
 			"warning",
 		);
 		refreshBadge();
@@ -1088,7 +1099,7 @@ export default function (pi: ExtensionAPI) {
 		const defaultPrice = result.defaultPrice;
 		const priceHint =
 			defaultPrice?.prompt !== undefined && defaultPrice?.completion !== undefined
-				? ` (default $${formatRate(defaultPrice.prompt)}/$${formatRate(defaultPrice.completion)} per 1M)`
+				? ` (default $${formatNumber(defaultPrice.prompt)}/$${formatNumber(defaultPrice.completion)} per 1M)`
 				: "";
 		const choice = await safeSelect(
 			ctx,
@@ -1236,10 +1247,10 @@ export default function (pi: ExtensionAPI) {
 
 	async function handleCaching(rest: string, ctx: ExtensionCommandContext): Promise<void> {
 		const { flags, value } = parseRoutingArgs(rest);
-		const global = flags.has("--global");
+		const isGlobal = flags.has("--global");
 		const lower = value.trim().toLowerCase();
 		if (lower === "") {
-			if (!global && activeNanoGptModel(ctx) === undefined) {
+			if (!isGlobal && activeNanoGptModel(ctx) === undefined) {
 				requireModelId(ctx, "showing its caching override");
 				return;
 			}
@@ -1255,7 +1266,7 @@ export default function (pi: ExtensionAPI) {
 			);
 			return;
 		}
-		if (global) {
+		if (isGlobal) {
 			if (mode === undefined) {
 				const { caching: _caching, ...restConfig } = config;
 				const saved = await commitConfig(sanitizeConfig(restConfig));
