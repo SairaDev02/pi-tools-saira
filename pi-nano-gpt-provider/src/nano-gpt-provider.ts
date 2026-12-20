@@ -465,6 +465,25 @@ function formatResolved<T>(setting: ResolvedSetting<T> | undefined): string {
 	return setting ? `${setting.value} (${SOURCE_LABELS[setting.source]})` : "unset";
 }
 
+/** Footer status key for the zero-token nano-gpt routing badge. */
+const BADGE_KEY = "nano-gpt";
+
+/**
+ * Compact badge text for effective routing; undefined means default routing
+ * (the badge is cleared). A pin takes precedence, matching request resolution,
+ * so pinned models show only the provider id.
+ */
+function badgeText(routing: EffectiveRouting): string | undefined {
+	if (routing.pin !== undefined) return `nano-gpt: ${routing.pin.value}`;
+	const parts: string[] = [];
+	if (routing.sort !== undefined) parts.push(`sort=${routing.sort.value}`);
+	const caching = routing.caching?.value ?? "off";
+	if (caching === "on") parts.push(parts.length > 0 ? "cache" : "caching");
+	else if (caching === "sticky") parts.push("sticky-cache");
+	if (parts.length === 0) return undefined;
+	return `nano-gpt: ${parts.join("+")}`;
+}
+
 export interface ActiveModelRef {
 	provider?: string;
 	id?: string;
@@ -628,10 +647,33 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	// Footer badge rendering lands in #12; keep the sync hook present and safe
-	// to call from commands and lifecycle events now.
-	function refreshBadge(): void {
-		if (!currentCtx?.hasUI) return;
+	/** Status UI is optional and must never throw into the agent loop. */
+	function setBadgeStatus(ctx: ExtensionContext | undefined, text: string | undefined): void {
+		if (!ctx?.hasUI) return;
+		const ui = ctx.ui;
+		if (!ui || typeof ui.setStatus !== "function") return;
+		try {
+			ui.setStatus(BADGE_KEY, text);
+		} catch {
+			/* absorb status UI failures */
+		}
+	}
+
+	/** Sync the footer badge from the active model and current routing config. */
+	function refreshBadge(modelOverride?: ActiveModelRef): void {
+		const ctx = currentCtx;
+		if (!ctx?.hasUI) return;
+		const model = modelOverride ?? ctx.model;
+		let text: string | undefined;
+		if (model?.provider === "nano-gpt" && typeof model.id === "string" && model.id.trim() !== "") {
+			text = badgeText(resolveEffectiveRouting(model.id, config, process.env));
+		}
+		setBadgeStatus(ctx, text);
+	}
+
+	/** Clear the footer badge unconditionally (shutdown). */
+	function clearBadge(ctx: ExtensionContext | undefined): void {
+		setBadgeStatus(ctx, undefined);
 	}
 
 	function activeNanoGptModel(ctx: ExtensionCommandContext): { id: string } | undefined {
@@ -1024,15 +1066,16 @@ export default function (pi: ExtensionAPI) {
 		refreshBadge();
 	});
 
-	pi.on("model_select", (_event, ctx) => {
+	pi.on("model_select", (event, ctx) => {
 		currentCtx = ctx;
-		refreshBadge();
+		const model = (event as { model?: ActiveModelRef } | undefined)?.model ?? ctx?.model;
+		refreshBadge(model);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
-		// #12 clears the footer badge here on shutdown.
-		currentCtx = ctx;
-		refreshBadge();
+		const target = ctx ?? currentCtx;
+		clearBadge(target);
+		if (currentCtx !== undefined && currentCtx !== target) clearBadge(currentCtx);
 		currentCtx = undefined;
 	});
 
