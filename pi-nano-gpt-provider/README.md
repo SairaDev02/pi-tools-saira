@@ -66,10 +66,11 @@ Direct subcommands work offline, without discovery:
 
 Precedence: per-model override > persisted global config > env default. A provider pin wins outright — when pinned, `provider.sort` and `caching`/`stickyProvider` are not sent. Argument completion (`getArgumentCompletions`) covers every subcommand, value, and flag.
 
-### Billing and caching caveats
+### Billing, caching, and output-limit caveats
 
 - **PAYG markup**: explicit provider selection (`provider.only`) and active ranking sorts (`speed`, `throughput`, `latency`, `price`) bypass NanoGPT subscription coverage and bill Pay-As-You-Go (PAYG) at the resolved provider's price plus NanoGPT's provider-selection markup (normally 5%). The command notices and this README say so when you enable one.
 - **Caching can fail on uncached models**: sending `caching: true` fails requests when a model has no usable cache-capable provider. That is why global caching is opt-in and warns when enabled; soft `provider.sort` is safely ignored by NanoGPT on fixed-route models.
+- **Provider output-token limits (`max_completion_tokens`)**: Pi sends the model's catalog `maxTokens` limit on outgoing requests, and some upstream providers enforce a lower `maxOutputTokens` cap than the model's catalog maximum (shown as `max out <N>` in the `/nano-gpt` picker when below the catalog cap). Pinning a provider whose limit is lower than Pi's requested budget can fail with HTTP `400` (`model_parameter_incompatible` on `max_completion_tokens`), and under `provider.sort` NanoGPT skips providers that cannot satisfy the requested output budget. Switch to a provider with a higher limit, clear the pin, or lower the output budget if you encounter this error.
 
 ### Footer badge
 
