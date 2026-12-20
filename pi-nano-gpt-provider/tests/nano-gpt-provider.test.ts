@@ -1818,7 +1818,7 @@ function lastBadge(statuses: Array<[string, string | undefined]>): string | unde
 // --- 8. live provider discovery + interactive picker (#13) ------------------
 console.log("\n== live provider discovery + interactive picker ==");
 
-const DISCOVERY_URL = "https://api.nano-gpt.com/api/models/z-ai/glm-5.3/providers";
+const DISCOVERY_URL = "https://api.nano-gpt.com/api/models/z-ai%2Fglm-5.3/providers";
 
 const DISCOVERY_PAYLOAD = {
 	supportsProviderSelection: true,
@@ -1849,6 +1849,58 @@ const DISCOVERY_PAYLOAD = {
 			provider: "downhost",
 			available: false,
 			pricing: { prompt: 0.1, completion: 0.3, unit: "per_million_tokens" },
+			features: { promptCaching: false },
+		},
+	],
+};
+
+// Live response shape verified against api.nano-gpt.com (Per1kTokens pricing,
+// nested effective_price/list_price under effectivePricing, supportsPromptCaching).
+const LIVE_DISCOVERY_PAYLOAD = {
+	supportsProviderSelection: true,
+	defaultPrice: {
+		inputPer1kTokens: 0.0008,
+		outputPer1kTokens: 0.0037,
+		cacheReadInputPer1kTokens: 0.00016,
+	},
+	providers: [
+		{
+			provider: "chutes",
+			available: true,
+			pricing: {
+				inputPer1kTokens: 0.0009975,
+				outputPer1kTokens: 0.0042,
+				cacheReadInputPer1kTokens: 0.000168,
+			},
+			effectivePricing: {
+				effective_price: {
+					inputPer1kTokens: 0.0009975,
+					outputPer1kTokens: 0.0042,
+					cacheReadInputPer1kTokens: 0.000168,
+				},
+				list_price: { inputPer1kTokens: 0.001, outputPer1kTokens: 0.005 },
+				unit: "per_1k_tokens",
+			},
+			supportsPromptCaching: true,
+			maxOutputTokens: 32_768,
+			quantization: "fp8",
+			tps: 42,
+			ttftMs: 250,
+			features: {},
+		},
+		{
+			provider: "lists",
+			available: true,
+			effectivePricing: {
+				effective_price: {},
+				list_price: { inputPer1kTokens: 0.001, outputPer1kTokens: 0.005 },
+				unit: "per_1k_tokens",
+			},
+		},
+		{
+			provider: "directperk",
+			available: true,
+			pricing: { inputPer1kTokens: 0.0005, outputPer1kTokens: 0.002 },
 			features: { promptCaching: false },
 		},
 	],
@@ -1904,22 +1956,31 @@ function makePickerContext(
 
 // URL construction and defensive parsing (pure, no fetch).
 {
+	const liveExamples = [
+		["moonshotai/kimi-k2.6", "https://api.nano-gpt.com/api/models/moonshotai%2Fkimi-k2.6/providers"],
+		["deepseek/deepseek-v3.2", "https://api.nano-gpt.com/api/models/deepseek%2Fdeepseek-v3.2/providers"],
+	];
 	check(
-		"providers URL preserves literal slash in canonical model id",
+		"providers URL encodes full canonical model id with %2F (live examples)",
+		liveExamples.every(([id, expected]) => buildProvidersUrl(id) === expected),
+		liveExamples.map(([id]) => buildProvidersUrl(id)).join(", "),
+	);
+	check(
+		"providers URL encodes slash in canonical model id as %2F",
 		buildProvidersUrl("z-ai/glm-5.3") === DISCOVERY_URL,
 		buildProvidersUrl("z-ai/glm-5.3"),
 	);
 	const encoded = buildProvidersUrl("meta-llama/Llama 3.3 (70B)");
 	check(
-		"providers URL encodes each segment individually",
-		encoded === "https://api.nano-gpt.com/api/models/meta-llama/Llama%203.3%20(70B)/providers" &&
-			!encoded.includes("%2F"),
+		"providers URL encodes the whole id as one path segment",
+		encoded === "https://api.nano-gpt.com/api/models/meta-llama%2FLlama%203.3%20(70B)/providers" &&
+			encoded.includes("%2F"),
 		encoded,
 	);
 	const queryEncoded = buildProvidersUrl("openai/gpt?x=1&y=2");
 	check(
-		"providers URL encodes query characters inside a segment",
-		queryEncoded === "https://api.nano-gpt.com/api/models/openai/gpt%3Fx%3D1%26y%3D2/providers",
+		"providers URL encodes query characters inside the single segment",
+		queryEncoded === "https://api.nano-gpt.com/api/models/openai%2Fgpt%3Fx%3D1%26y%3D2/providers",
 		queryEncoded,
 	);
 	check(
@@ -2017,6 +2078,52 @@ function makePickerContext(
 	check(
 		"discovery parse reads explicit fixed route",
 		parseProviderDiscovery({ supportsProviderSelection: false, providers: [] })?.supportsProviderSelection === false,
+	);
+
+	const live = parseProviderDiscovery(LIVE_DISCOVERY_PAYLOAD);
+	check(
+		"discovery parse reads live Per1kTokens defaultPrice scaled once",
+		live?.defaultPrice?.prompt !== undefined &&
+			Math.abs(live.defaultPrice.prompt - 0.8) < 1e-9 &&
+			live.defaultPrice.completion !== undefined &&
+			Math.abs(live.defaultPrice.completion - 3.7) < 1e-9,
+		JSON.stringify(live?.defaultPrice),
+	);
+	check(
+		"discovery parse reads live nested effective_price Per1kTokens without double-scaling",
+		live?.providers[0]?.pricing?.prompt !== undefined &&
+			Math.abs(live.providers[0].pricing.prompt - 0.9975) < 1e-9 &&
+			live.providers[0].pricing.completion !== undefined &&
+			Math.abs(live.providers[0].pricing.completion - 4.2) < 1e-9,
+		JSON.stringify(live?.providers[0]?.pricing),
+	);
+	check(
+		"discovery parse reads live direct pricing Per1kTokens",
+		live?.providers[2]?.pricing?.prompt !== undefined &&
+			Math.abs(live.providers[2].pricing.prompt - 0.5) < 1e-9 &&
+			live.providers[2].pricing.completion !== undefined &&
+			Math.abs(live.providers[2].pricing.completion - 2) < 1e-9,
+		JSON.stringify(live?.providers[2]?.pricing),
+	);
+	check(
+		"discovery parse falls back to list_price when effective_price is empty",
+		live?.providers[1]?.pricing?.prompt !== undefined &&
+			Math.abs(live.providers[1].pricing.prompt - 1) < 1e-9 &&
+			live.providers[1].pricing.completion !== undefined &&
+			Math.abs(live.providers[1].pricing.completion - 5) < 1e-9,
+		JSON.stringify(live?.providers[1]?.pricing),
+	);
+	check(
+		"discovery prompt caching falls back to top-level supportsPromptCaching",
+		live?.providers[0]?.promptCaching === true &&
+			live?.providers[2]?.promptCaching === false,
+		JSON.stringify(live?.providers.map((provider) => provider.promptCaching)),
+	);
+	const liveRow = formatProviderOption(live!.providers[0], 65_536);
+	check(
+		"live provider row shows Per1kTokens prices as per-1M rates",
+		liveRow.includes("$0.9975/$4.2 per 1M") && liveRow.includes("prompt-cache: yes"),
+		liveRow,
 	);
 
 	const row = formatProviderOption(parsed!.providers[0], 65_536);
@@ -2167,6 +2274,31 @@ function makePickerContext(
 				);
 				check("cancelled picker writes no config", JSON.stringify(readJsonIfAny(file)) === "{}", JSON.stringify(readJsonIfAny(file)));
 				check("cancelled picker leaves badge untouched", picker.statuses.length === 0, JSON.stringify(picker.statuses));
+
+				const restoreLive = stubFetch(() => jsonResponse(LIVE_DISCOVERY_PAYLOAD));
+				try {
+					const livePicker = makePickerContext(model, [undefined]);
+					await run("", livePicker.ctx);
+					const liveTitle = livePicker.selectCalls[0]?.title ?? "";
+					const liveOptions = livePicker.selectCalls[0]?.options ?? [];
+					check(
+						"live picker title shows defaultPrice Per1kTokens as per-1M rates",
+						liveTitle.includes("$0.8/$3.7 per 1M"),
+						liveTitle,
+					);
+					check(
+						"live picker provider row shows nested effective_price per-1M rates",
+						liveOptions.some(
+							(option) =>
+								option.startsWith("chutes ") &&
+								option.includes("$0.9975/$4.2 per 1M") &&
+								option.includes("prompt-cache: yes"),
+						),
+						JSON.stringify(liveOptions),
+					);
+				} finally {
+					restoreLive();
+				}
 			} finally {
 				restore();
 			}

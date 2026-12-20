@@ -660,34 +660,57 @@ export type ProviderDiscoveryResult =
 	| { ok: false; error: string };
 
 /**
- * Build `GET /api/models/<canonicalId>/providers`, encoding each `/`-split
- * segment individually so literal slashes in model ids survive as path
- * separators (the endpoint expects `z-ai/glm-5.3`, not `z-ai%2Fglm-5.3`).
+ * Build `GET /api/models/<canonicalId>/providers`, encoding the full canonical
+ * id as one path segment: live `api.nano-gpt.com` returns 404 for literal
+ * slashes and requires `/` as `%2F`.
  */
 export function buildProvidersUrl(canonicalId: string): string {
-	const encoded = canonicalId
-		.split("/")
-		.map((segment) => encodeURIComponent(segment))
-		.join("/");
-	return `${API_HOST}/api/models/${encoded}/providers`;
+	return `${API_HOST}/api/models/${encodeURIComponent(canonicalId)}/providers`;
 }
 
 function defaultTrueFlag(value: unknown): boolean {
 	return value === undefined || value === true;
 }
 
-/** Parse a `{ prompt, completion, unit }` or scalar number price into per-million rates. */
-function parsePricePair(value: unknown): ProviderPricePair | undefined {
+/** Parse one price source's fields into per-million-token USD rates. */
+function parsePriceFields(source: Record<string, unknown>, unit: unknown): ProviderPricePair | undefined {
+	// `inputPer1kTokens` / `outputPer1kTokens` are already per-1k, so scale them
+	// once and ignore `unit` (avoiding double-scaling when the outer object also
+	// declares `unit: "per_1k_tokens"`).
+	const inputPer1k = nonNegativeNumber(source.inputPer1kTokens);
+	const outputPer1k = nonNegativeNumber(source.outputPer1kTokens);
+	const prompt =
+		inputPer1k !== undefined
+			? inputPer1k * 1000
+			: nonNegativeNumber(perMillionTokens(source.prompt ?? source.input, unit));
+	const completion =
+		outputPer1k !== undefined
+			? outputPer1k * 1000
+			: nonNegativeNumber(perMillionTokens(source.completion ?? source.output, unit));
+	if (prompt === undefined && completion === undefined) return undefined;
+	return { prompt, completion };
+}
+
+/**
+ * Parse a price object into per-million rates. Unwraps nested
+ * `effective_price` then `list_price` (used by live `effectivePricing`), then
+ * falls back to the object itself, supporting `inputPer1kTokens` /
+ * `outputPer1kTokens`, `{ prompt, completion, unit }`, and scalar numbers.
+ */
+function parsePricePair(value: unknown, outerUnit?: unknown): ProviderPricePair | undefined {
 	if (typeof value === "number") {
 		const prompt = nonNegativeNumber(value);
 		return prompt === undefined ? undefined : { prompt };
 	}
 	if (!isRecord(value)) return undefined;
-	const unit = value.unit;
-	const prompt = nonNegativeNumber(perMillionTokens(value.prompt ?? value.input, unit));
-	const completion = nonNegativeNumber(perMillionTokens(value.completion ?? value.output, unit));
-	if (prompt === undefined && completion === undefined) return undefined;
-	return { prompt, completion };
+	const unit = value.unit ?? outerUnit;
+	for (const key of ["effective_price", "list_price"] as const) {
+		const nested = value[key];
+		if (!isRecord(nested)) continue;
+		const parsed = parsePriceFields(nested, nested.unit ?? unit);
+		if (parsed !== undefined) return parsed;
+	}
+	return parsePriceFields(value, unit);
 }
 
 /**
@@ -717,7 +740,7 @@ export function parseProviderDiscovery(payload: unknown): ProviderDiscovery | un
 			quantization,
 			tps: positiveNumber(raw.tps),
 			ttftMs: nonNegativeNumber(raw.ttftMs),
-			promptCaching: features?.promptCaching === true,
+			promptCaching: features?.promptCaching === true || raw.supportsPromptCaching === true,
 		});
 	}
 	return {
