@@ -1464,6 +1464,346 @@ async function wireFor(ext: ReturnType<typeof createExtension>, modelId: string)
 	check("completions return null for unknown subcommand args", (await values("sort --model speed extra")) === null);
 }
 
+// --- 7. zero-token footer badge (#12) --------------------------------------
+console.log("\n== zero-token footer badge ==");
+
+const BADGE_KEY = "nano-gpt";
+
+function makeBadgeContext(
+	model: any,
+	options: { hasUI?: boolean; ui?: boolean; throwOnSetStatus?: boolean } = {},
+) {
+	const statuses: Array<[string, string | undefined]> = [];
+	const notices: Array<{ message: string; type: string | undefined }> = [];
+	const hasUI = options.hasUI ?? true;
+	const ui =
+		options.ui === false
+			? undefined
+			: {
+					notify: (message: string, type?: string) => {
+						notices.push({ message, type });
+					},
+					setStatus: (key: string, text: string | undefined) => {
+						if (options.throwOnSetStatus) throw new Error("status boom");
+						statuses.push([key, text]);
+					},
+					select: async () => undefined,
+				};
+	return { ctx: { hasUI, model, ui } as any, statuses, notices };
+}
+
+function lastBadge(statuses: Array<[string, string | undefined]>): string | undefined {
+	for (let i = statuses.length - 1; i >= 0; i--) {
+		if (statuses[i][0] === BADGE_KEY) return statuses[i][1];
+	}
+	return undefined;
+}
+
+// Every badge state renders compactly on model_select, using one status key.
+{
+	const file = routingFile("badge-states");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			models: {
+				"m-pin": { provider: "provider-x", sort: "price", caching: "sticky" },
+				"m-sort-speed": { sort: "speed" },
+				"m-sort-throughput": { sort: "throughput" },
+				"m-sort-latency": { sort: "latency" },
+				"m-sort-price": { sort: "price" },
+				"m-sort-auto": { sort: "auto" },
+				"m-sort-none": { sort: "none" },
+				"m-sort-default": { sort: "default" },
+				"m-cache-on": { caching: "on" },
+				"m-cache-sticky": { caching: "sticky" },
+				"m-cache-off": { caching: "off" },
+				"m-combined": { sort: "price", caching: "on" },
+				"m-combined-sticky": { sort: "latency", caching: "sticky" },
+				"m-default": {},
+			},
+		}),
+		"utf8",
+	);
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const select = eventHandler(ext, "model_select") as (event: any, ctx: any) => any;
+			const cases: Array<[string, string, string | undefined]> = [
+				["m-pin", "pin renders provider id (pin wins over sort/caching)", "nano-gpt: provider-x"],
+				["m-sort-speed", "sort speed", "nano-gpt: sort=speed"],
+				["m-sort-throughput", "sort throughput", "nano-gpt: sort=throughput"],
+				["m-sort-latency", "sort latency", "nano-gpt: sort=latency"],
+				["m-sort-price", "sort price", "nano-gpt: sort=price"],
+				["m-sort-auto", "sort auto", "nano-gpt: sort=auto"],
+				["m-sort-none", "sort none", "nano-gpt: sort=none"],
+				["m-sort-default", "sort default", "nano-gpt: sort=default"],
+				["m-cache-on", "caching on", "nano-gpt: caching"],
+				["m-cache-sticky", "caching sticky", "nano-gpt: sticky-cache"],
+				["m-cache-off", "caching off is default (hidden)", undefined],
+				["m-combined", "sort + caching combined", "nano-gpt: sort=price+cache"],
+				["m-combined-sticky", "sort + sticky caching combined", "nano-gpt: sort=latency+sticky-cache"],
+				["m-default", "default/unset routing hidden", undefined],
+			];
+			for (const [id, label, expected] of cases) {
+				const { ctx, statuses } = makeBadgeContext({ provider: "nano-gpt", id });
+				await select({ type: "model_select", model: ctx.model }, ctx);
+				check(
+					`badge ${label}`,
+					statuses.length > 0 && lastBadge(statuses) === expected,
+					JSON.stringify(statuses),
+				);
+			}
+			// All updates use the single status key.
+			let otherKeys = 0;
+			const ctx = makeBadgeContext({ provider: "nano-gpt", id: "m-pin" });
+			await select({ type: "model_select", model: ctx.ctx.model }, ctx.ctx);
+			for (const [key] of ctx.statuses) if (key !== BADGE_KEY) otherKeys++;
+			check("badge updates use one status key", otherKeys === 0 && ctx.statuses.length > 0, JSON.stringify(ctx.statuses));
+		},
+	);
+}
+
+// Switching between nano-gpt models, non-nano-gpt providers, and no model.
+{
+	const file = routingFile("badge-switching");
+	writeFileSync(file, JSON.stringify({ models: { "m-a": { provider: "provider-a" }, "m-b": { sort: "price" } } }), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const select = eventHandler(ext, "model_select") as (event: any, ctx: any) => any;
+
+			const a = makeBadgeContext({ provider: "nano-gpt", id: "m-a" });
+			await select({ type: "model_select" }, a.ctx);
+			check("switch to pinned nano-gpt model shows pin", lastBadge(a.statuses) === "nano-gpt: provider-a", JSON.stringify(a.statuses));
+
+			const b = makeBadgeContext({ provider: "nano-gpt", id: "m-b" });
+			await select({ type: "model_select" }, b.ctx);
+			check("switch to sorted nano-gpt model updates badge", lastBadge(b.statuses) === "nano-gpt: sort=price", JSON.stringify(b.statuses));
+
+			const foreign = makeBadgeContext({ provider: "openai", id: "m-a" });
+			await select({ type: "model_select" }, foreign.ctx);
+			check(
+				"switch to non-nano-gpt provider clears badge",
+				foreign.statuses.length > 0 && lastBadge(foreign.statuses) === undefined,
+				JSON.stringify(foreign.statuses),
+			);
+
+			const noModel = makeBadgeContext(undefined);
+			await select({ type: "model_select" }, noModel.ctx);
+			check(
+				"undefined active model clears badge",
+				noModel.statuses.length > 0 && lastBadge(noModel.statuses) === undefined,
+				JSON.stringify(noModel.statuses),
+			);
+
+			const back = makeBadgeContext({ provider: "nano-gpt", id: "m-a" });
+			await select({ type: "model_select" }, back.ctx);
+			check("switching back shows badge again", lastBadge(back.statuses) === "nano-gpt: provider-a", JSON.stringify(back.statuses));
+		},
+	);
+}
+
+// session_start restores persisted routing into the badge (and clears it on default).
+{
+	const file = routingFile("badge-session-start");
+	writeFileSync(file, JSON.stringify({ models: { "m-start": { provider: "provider-start" } } }), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const start = eventHandler(ext, "session_start") as (event: any, ctx: any) => any;
+			const active = makeBadgeContext({ provider: "nano-gpt", id: "m-start" });
+			await start({ type: "session_start" }, active.ctx);
+			check(
+				"session_start restores persisted routing badge",
+				active.statuses.length > 0 && lastBadge(active.statuses) === "nano-gpt: provider-start",
+				JSON.stringify(active.statuses),
+			);
+
+			writeFileSync(file, JSON.stringify({}), "utf8");
+			const cleared = makeBadgeContext({ provider: "nano-gpt", id: "m-start" });
+			await start({ type: "session_start" }, cleared.ctx);
+			check(
+				"session_start clears badge when persisted config has default routing",
+				cleared.statuses.length > 0 && lastBadge(cleared.statuses) === undefined,
+				JSON.stringify(cleared.statuses),
+			);
+		},
+	);
+}
+
+// Env defaults (NANOGPT_PROVIDER_SORT / NANOGPT_PROVIDER_CACHING) feed the badge live.
+{
+	const file = routingFile("badge-env");
+	writeFileSync(file, JSON.stringify({}), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const select = eventHandler(ext, "model_select") as (event: any, ctx: any) => any;
+			const initial = makeBadgeContext({ provider: "nano-gpt", id: "m-env" });
+			await select({ type: "model_select" }, initial.ctx);
+			check("no env defaults hides badge", lastBadge(initial.statuses) === undefined, JSON.stringify(initial.statuses));
+
+			await withRoutingEnv({ NANOGPT_PROVIDER_SORT: "throughput", NANOGPT_PROVIDER_CACHING: "sticky" }, async () => {
+				const both = makeBadgeContext({ provider: "nano-gpt", id: "m-env" });
+				await select({ type: "model_select" }, both.ctx);
+				check(
+					"env sort+caching reflect in badge",
+					lastBadge(both.statuses) === "nano-gpt: sort=throughput+sticky-cache",
+					JSON.stringify(both.statuses),
+				);
+			});
+			await withRoutingEnv({ NANOGPT_PROVIDER_SORT: "speed", NANOGPT_PROVIDER_CACHING: "false" }, async () => {
+				const sortOnly = makeBadgeContext({ provider: "nano-gpt", id: "m-env" });
+				await select({ type: "model_select" }, sortOnly.ctx);
+				check("env sort only badge", lastBadge(sortOnly.statuses) === "nano-gpt: sort=speed", JSON.stringify(sortOnly.statuses));
+			});
+			await withRoutingEnv({ NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: "true" }, async () => {
+				const cacheOnly = makeBadgeContext({ provider: "nano-gpt", id: "m-env" });
+				await select({ type: "model_select" }, cacheOnly.ctx);
+				check("env caching only badge", lastBadge(cacheOnly.statuses) === "nano-gpt: caching", JSON.stringify(cacheOnly.statuses));
+			});
+		},
+	);
+}
+
+// Every mutating /nano-gpt command refreshes the badge immediately.
+{
+	const file = routingFile("badge-commands");
+	writeFileSync(file, JSON.stringify({}), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const run = commandHandler(ext);
+			const start = eventHandler(ext, "session_start") as (event: any, ctx: any) => any;
+			const active = makeBadgeContext({ provider: "nano-gpt", id: "m-cmd" });
+			await start({ type: "session_start" }, active.ctx);
+			const refreshAfter = async (
+				args: string,
+				label: string,
+				expected: string | undefined,
+				ctx = active.ctx,
+				statuses = active.statuses,
+			) => {
+				const before = statuses.length;
+				await run(args, ctx);
+				check(
+					`badge refreshed after ${label}`,
+					statuses.length > before && lastBadge(statuses) === expected,
+					JSON.stringify(statuses.slice(before)),
+				);
+			};
+
+			await refreshAfter("sort price", "global sort", "nano-gpt: sort=price");
+			await refreshAfter("caching on", "per-model caching on", "nano-gpt: sort=price+cache");
+			await refreshAfter("caching sticky", "per-model caching sticky", "nano-gpt: sort=price+sticky-cache");
+			await refreshAfter("use provider-pin", "use", "nano-gpt: provider-pin");
+			await refreshAfter("clear", "clear", "nano-gpt: sort=price");
+			await refreshAfter("sort --model latency", "per-model sort", "nano-gpt: sort=latency");
+			await refreshAfter("sort --model clear", "per-model sort clear", "nano-gpt: sort=price");
+			await refreshAfter("caching --global on", "global caching", "nano-gpt: sort=price+cache");
+			await refreshAfter("caching --global clear", "global caching clear", "nano-gpt: sort=price");
+			await refreshAfter("clear all", "clear all", undefined);
+
+			const foreign = makeBadgeContext({ provider: "openai", id: "gpt-5" });
+			await refreshAfter("sort speed", "global sort on non-nano-gpt model", undefined, foreign.ctx, foreign.statuses);
+			await refreshAfter("clear all", "clear all on non-nano-gpt model", undefined, foreign.ctx, foreign.statuses);
+		},
+	);
+}
+
+// session_shutdown clears the badge.
+{
+	const file = routingFile("badge-shutdown");
+	writeFileSync(file, JSON.stringify({ models: { "m-shut": { provider: "provider-shut" } } }), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const start = eventHandler(ext, "session_start") as (event: any, ctx: any) => any;
+			const shutdown = eventHandler(ext, "session_shutdown") as (event: any, ctx: any) => any;
+			const active = makeBadgeContext({ provider: "nano-gpt", id: "m-shut" });
+			await start({ type: "session_start" }, active.ctx);
+			check("badge shown before shutdown", lastBadge(active.statuses) === "nano-gpt: provider-shut", JSON.stringify(active.statuses));
+			const before = active.statuses.length;
+			await shutdown({ type: "session_shutdown" }, active.ctx);
+			check(
+				"session_shutdown clears badge",
+				active.statuses.length > before && lastBadge(active.statuses) === undefined,
+				JSON.stringify(active.statuses.slice(before)),
+			);
+		},
+	);
+}
+
+// Missing UI, hasUI=false, and status API errors are absorbed.
+{
+	const file = routingFile("badge-safety");
+	writeFileSync(file, JSON.stringify({ models: { "m-safe": { provider: "provider-safe" } } }), "utf8");
+	await withRoutingEnv(
+		{ NANOGPT_PROVIDER_CONFIG: file, NANOGPT_PROVIDER_SORT: undefined, NANOGPT_PROVIDER_CACHING: undefined },
+		async () => {
+			const ext = createExtension();
+			const start = eventHandler(ext, "session_start") as (event: any, ctx: any) => any;
+			const select = eventHandler(ext, "model_select") as (event: any, ctx: any) => any;
+			const shutdown = eventHandler(ext, "session_shutdown") as (event: any, ctx: any) => any;
+			const run = commandHandler(ext);
+
+			// hasUI false: no status calls and no throws.
+			const noUiFlag = makeBadgeContext({ provider: "nano-gpt", id: "m-safe" }, { hasUI: false });
+			let threw = false;
+			try {
+				await start({ type: "session_start" }, noUiFlag.ctx);
+				await select({ type: "model_select" }, noUiFlag.ctx);
+				await run("sort price", noUiFlag.ctx);
+				await run("clear all", noUiFlag.ctx);
+				await shutdown({ type: "session_shutdown" }, noUiFlag.ctx);
+			} catch {
+				threw = true;
+			}
+			check("hasUI false never throws and skips status calls", !threw && noUiFlag.statuses.length === 0, JSON.stringify(noUiFlag.statuses));
+
+			// Missing ui object entirely: absorbed.
+			const noUiObject = makeBadgeContext({ provider: "nano-gpt", id: "m-safe" }, { ui: false });
+			threw = false;
+			try {
+				await start({ type: "session_start" }, noUiObject.ctx);
+				await select({ type: "model_select" }, noUiObject.ctx);
+				await run("sort price", noUiObject.ctx);
+				await shutdown({ type: "session_shutdown" }, noUiObject.ctx);
+			} catch {
+				threw = true;
+			}
+			check("missing ui object never throws", !threw, "");
+
+			// setStatus throwing: absorbed on every lifecycle path and after commands.
+			const throwing = makeBadgeContext(
+				{ provider: "nano-gpt", id: "m-safe" },
+				{ throwOnSetStatus: true },
+			);
+			threw = false;
+			try {
+				await start({ type: "session_start" }, throwing.ctx);
+				await select({ type: "model_select" }, throwing.ctx);
+				await run("use provider-safe", throwing.ctx);
+				await shutdown({ type: "session_shutdown" }, throwing.ctx);
+			} catch {
+				threw = true;
+			}
+			check("setStatus throwing is absorbed on all badge paths", !threw && throwing.statuses.length === 0, JSON.stringify(throwing.statuses));
+			check(
+				"notifications still delivered when setStatus throws",
+				throwing.notices.some((n) => /Pinned/i.test(n.message)),
+				JSON.stringify(throwing.notices),
+			);
+		},
+	);
+}
+
 rmSync(routingTempRoot, { recursive: true, force: true });
 
 // -----------------------------------------------------------------------------
