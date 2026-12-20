@@ -489,6 +489,7 @@ function readJsonIfAny(file: string): any {
 }
 
 const routingTempRoot = mkdtempSync(path.join(os.tmpdir(), "nano-gpt-provider-routing-"));
+process.on("exit", () => rmSync(routingTempRoot, { recursive: true, force: true }));
 const routingFile = (name: string) => path.join(routingTempRoot, `${name}.json`);
 
 // Registration surface and argument completions.
@@ -1922,10 +1923,50 @@ function makePickerContext(
 		queryEncoded,
 	);
 	check(
-		"discovery parse rejects non-object and missing providers",
+		"discovery parse rejects non-object payloads",
 		parseProviderDiscovery(null) === undefined &&
 			parseProviderDiscovery([]) === undefined &&
-			parseProviderDiscovery({ supportsProviderSelection: true }) === undefined,
+			parseProviderDiscovery("nope") === undefined,
+	);
+	check(
+		"discovery parse treats absent, null, or non-array providers as empty",
+		parseProviderDiscovery({ supportsProviderSelection: false })?.providers.length === 0 &&
+			parseProviderDiscovery({ providers: null })?.providers.length === 0 &&
+			parseProviderDiscovery({ providers: "junk" })?.providers.length === 0,
+	);
+	const numericPrices = parseProviderDiscovery({
+		defaultPrice: 0.4,
+		providers: [{ provider: "numeric", pricing: 0.15 }],
+	});
+	check(
+		"discovery parse accepts numeric prices per 1M",
+		numericPrices?.defaultPrice?.prompt === 0.4 &&
+			numericPrices.defaultPrice.completion === undefined &&
+			numericPrices?.providers[0]?.pricing?.prompt === 0.15 &&
+			numericPrices.providers[0]?.pricing?.completion === undefined,
+		JSON.stringify(numericPrices),
+	);
+	const flagRows = parseProviderDiscovery({
+		supportsProviderSelection: true,
+		providers: [
+			{ provider: "explicit-true", available: true },
+			{ provider: "explicit-false", available: false },
+			{ provider: "null-available", available: null },
+			{ provider: "string-available", available: "true" },
+		],
+	});
+	check(
+		"discovery parse treats malformed availability as unavailable",
+		flagRows?.providers[0]?.available === true &&
+			flagRows?.providers[1]?.available === false &&
+			flagRows?.providers[2]?.available === false &&
+			flagRows?.providers[3]?.available === false,
+		JSON.stringify(flagRows?.providers.map((p) => p.available)),
+	);
+	check(
+		"discovery parse treats malformed supportsProviderSelection as false",
+		parseProviderDiscovery({ supportsProviderSelection: null, providers: [] })?.supportsProviderSelection === false &&
+			parseProviderDiscovery({ supportsProviderSelection: true, providers: [] })?.supportsProviderSelection === true,
 	);
 	const parsed = parseProviderDiscovery(DISCOVERY_PAYLOAD);
 	check(
@@ -2441,6 +2482,24 @@ function makePickerContext(
 				restoreMenu();
 			}
 
+			const restoreBare = stubFetch(() => jsonResponse({ supportsProviderSelection: false }));
+			try {
+				const picker = makePickerContext(model, [undefined]);
+				await run("", picker.ctx);
+				const options = picker.selectCalls[0]?.options ?? [];
+				check(
+					"fixed-route payload without providers still shows notice and menu",
+					picker.notices.some((n) => /fixed upstream route/i.test(n.message)) &&
+						options.length === 3 &&
+						options.includes("Sort…") &&
+						options.includes("Caching…") &&
+						options.includes("Status"),
+					JSON.stringify({ notices: picker.notices, options }),
+				);
+			} finally {
+				restoreBare();
+			}
+
 			const restoreSort = stubFetch(() => jsonResponse(FIXED_PAYLOAD));
 			try {
 				const picker = makePickerContext(model, ["Sort…", "Model sort: speed"]);
@@ -2627,7 +2686,7 @@ function makePickerContext(
 				restoreMalformed();
 			}
 
-			const restoreShape = stubFetch(() => jsonResponse({ supportsProviderSelection: true }));
+			const restoreShape = stubFetch(() => jsonResponse(null));
 			try {
 				const picker = makePickerContext(model, []);
 				let threw = false;

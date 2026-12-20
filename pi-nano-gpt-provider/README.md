@@ -42,14 +42,14 @@ Once installed, `nano-gpt` appears alongside your other providers:
 
 `/nano-gpt` with **no arguments** opens an interactive picker on the active `nano-gpt` model. In interactive UI mode it fetches `GET https://api.nano-gpt.com/api/models/<canonicalId>/providers` on demand (never at startup and never during catalog refresh) and presents a `ctx.ui.select` menu:
 
-- One row per **available** upstream provider, formatted with provider ID, live pricing (`effectivePricing`, else `pricing`), prompt-caching support, recent throughput (TPS), recent latency (TTFT), quantization, and maximum output limit — the limit is shown only when it is lower than the active model's catalog `maxTokens`. Unavailable rows are excluded.
+- One row per **available** upstream provider, formatted with provider ID, live pricing (`effectivePricing`, else `pricing`; a `{ prompt, completion, unit }` object or a scalar per-million number), prompt-caching support, recent throughput (TPS), recent latency (TTFT), quantization, and maximum output limit — the limit is shown only when it is lower than the active model's catalog `maxTokens`. Unavailable rows are excluded.
 - `Auto (clear pin)` — removes the current model's provider pin (keeping its sort/caching overrides).
 - `Sort…` — nested menu with per-model and global `provider.sort` values (`speed`, `throughput`, `latency`, `price`, `auto`, `none`, `default`) plus clear.
 - `Caching…` — nested menu with per-model and global prompt-cache modes (`off`, `on`, `sticky`) plus clear.
 
 Selecting a choice persists it, notifies (including the PAYG and global-caching warnings where applicable), and refreshes the footer badge. Cancelling the dialog leaves everything unchanged. The picker never mutates Pi's cached catalog model costs.
 
-Models that report `supportsProviderSelection: false` run on a fixed upstream route: `/nano-gpt` says so instead of offering provider pins, and still presents `Sort…`, `Caching…`, and `Status`. In non-interactive mode (`hasUI` false, no select dialog) or on a non-`nano-gpt` model, `/nano-gpt` falls back to the status report. Discovery failures (HTTP errors, network throws, timeouts/aborts, malformed JSON, unexpected payload shape) are absorbed with an informative notice and the status report — nothing is thrown into the agent loop.
+Models that report `supportsProviderSelection: false` run on a fixed upstream route: `/nano-gpt` says so instead of offering provider pins, and still presents `Sort…`, `Caching…`, and `Status`. An absent `available` or `supportsProviderSelection` flag defaults to true; explicit `false` or any malformed non-boolean value counts as false. An absent, `null`, or non-array `providers` field is treated as an empty list, so fixed-route payloads still render that menu; only `null`, primitives, or arrays count as an unexpected payload shape. In non-interactive mode (`hasUI` false, no select dialog) or on a non-`nano-gpt` model, `/nano-gpt` falls back to the status report. Discovery failures (HTTP errors, network throws, timeouts/aborts, malformed JSON, unexpected payload shape) are absorbed with an informative notice and the status report — nothing is thrown into the agent loop.
 
 Direct subcommands work offline, without discovery:
 
@@ -83,8 +83,8 @@ When non-default routing is active on a `nano-gpt` model, a compact zero-token b
 - **Costs**: at-cost USD per-million-token rates from the API. Cache reads/writes use `pricing.cacheReadInputPer1kTokens` / `cacheWriteInputPer1kTokens` (converted from per-1k) when present; otherwise they fall back to the input rate rather than under-reporting spend.
 - **Persistence**: a successful snapshot is written to Pi's models store (`models-store.json` in the agent directory) with a `checkedAt` timestamp. Offline/cache-only init restores it, and snapshots younger than five minutes (matching the API's `cache-control: s-maxage=300`) are reused without another request. `context.force` bypasses the freshness check.
 - **Failures never wipe the catalog**: non-OK responses, network errors, unparsable payloads, and empty catalogs all keep the last-known model list.
-- **Live provider discovery**: the providers endpoint is called only when you open the interactive `/nano-gpt` picker. Each `/`-split segment of the canonical model ID is encoded individually, so literal slashes survive (`…/api/models/z-ai/glm-5.3/providers`). The request sends `Authorization: Bearer <key>` when a key is available: the credential resolved by Pi's model registry for `nano-gpt` is preferred, with `NANOGPT_API_KEY` as the fallback.
-- **Routing persistence**: overrides live in `config.json` under `~/.pi/agent/nano-gpt-provider/` (override the path with `NANOGPT_PROVIDER_CONFIG`), written atomically (temp sibling + rename) and reloaded on `session_start`. Corrupt or unwritable configs are absorbed without throwing.
+- **Live provider discovery**: the providers endpoint is called only when you open the interactive `/nano-gpt` picker. Each `/`-split segment of the canonical model ID is encoded individually, so literal slashes survive (`…/api/models/z-ai/glm-5.3/providers`). The request sends `Authorization: Bearer <key>` when a key is available: the credential resolved by Pi's model registry for `nano-gpt` is preferred, with `NANOGPT_API_KEY` as the fallback. Parsing is defensive: `{ prompt, completion, unit }` and scalar numeric prices are read as per-million rates, while absent `available`/`supportsProviderSelection` flags default to true and explicit `false` or malformed values fail closed.
+- **Routing persistence**: overrides live in `<agent-dir>/nano-gpt-provider/config.json`, where `<agent-dir>` is `PI_CODING_AGENT_DIR` when set (non-blank) or `~/.pi/agent` otherwise (override the full path with `NANOGPT_PROVIDER_CONFIG`), written atomically (temp sibling + rename) and reloaded on `session_start`. Corrupt or unwritable configs are absorbed without throwing.
 
 ## Options
 
@@ -92,9 +92,10 @@ When non-default routing is active on a `nano-gpt` model, a compact zero-token b
 | --- | --- | --- |
 | `NANOGPT_API_KEY` | — | Fallback API key when no `nano-gpt` credential is stored via `/login`. Also used as the fallback auth for provider discovery. |
 | `NANOGPT_MODEL_SORT` | `favorites` | Catalog ordering: `favorites`, `mostused`, or `none`/`off`. Unknown values use `favorites`. |
-| `NANOGPT_PROVIDER_SORT` | — | Env default for `provider.sort` when no persisted override exists (`speed`, `throughput`, `latency`, `price`, `auto`, `none`, `default`). |
-| `NANOGPT_PROVIDER_CACHING` | — | Env default for prompt-cache routing when no persisted override exists (`off`, `on`, `sticky`; `true`/`false` accepted as aliases for `on`/`off`). |
-| `NANOGPT_PROVIDER_CONFIG` | `~/.pi/agent/nano-gpt-provider/config.json` | Path override for the persisted routing config file. |
+| `NANOGPT_PROVIDER_SORT` | — | Env default for `provider.sort` when no persisted override exists (`speed`, `throughput`, `latency`, `price`, `auto`, `none`, `default`; trimmed case-insensitively, invalid values ignored). |
+| `NANOGPT_PROVIDER_CACHING` | — | Env default for prompt-cache routing when no persisted override exists (`off`, `on`, `sticky`; `true`/`false` accepted as aliases for `on`/`off`; trimmed case-insensitively, invalid values ignored). |
+| `PI_CODING_AGENT_DIR` | `~/.pi/agent` | Agent directory used for the default config path (`<agent-dir>/nano-gpt-provider/config.json`); blank or unset falls back to `~/.pi/agent`. |
+| `NANOGPT_PROVIDER_CONFIG` | `<agent-dir>/nano-gpt-provider/config.json` | Path override for the persisted routing config file. |
 
 ## Development / tests
 
@@ -106,7 +107,7 @@ npm test
 npm run typecheck
 ```
 
-`npm run prepublishOnly` runs both. The suite currently has **339 assertions** covering:
+`npm run prepublishOnly` runs both. The suite currently has **344 assertions** covering:
 
 - catalog sort selection (`NANOGPT_MODEL_SORT` and URL construction)
 - detailed record mapping (capabilities, context/output limits, per-1k→per-million cache pricing, clamping, invalid ids)
@@ -115,7 +116,7 @@ npm run typecheck
 - routing config and the `/nano-gpt` command spine (registration, completions, `use`, guards, `before_provider_request` payload guards and shallow copy, status sources, env aliases, `clear`/`clear all`, reload persistence, corrupt/sanitized/unwritable configs)
 - `provider.sort` and prompt-cache routing (all seven sort values verbatim, global vs per-model precedence, caching `off`/`on`/`sticky`, warnings, pin suppression, sort + caching composition, completions)
 - the zero-token footer badge (every routing state, model switching, `session_start`/`session_shutdown`, env defaults, refresh after each mutating command, missing-UI/error absorption)
-- live provider discovery and the interactive picker (slashed canonical-ID URL segment encoding, registry/env/no-key auth, defensive parse of `supportsProviderSelection`/`defaultPrice`/`providers[]`/`features.promptCaching`/per-1k pricing, row formatting with `maxOutputTokens` only below the catalog cap, unavailable-row exclusion, pin/Auto/Sort…/Caching… selection with persistence + badge refresh + PAYG/global-caching notices, fixed-route models, non-UI/non-`nano-gpt`/missing-select fallbacks, HTTP/throw/malformed-JSON/bad-shape/timeout absorption, cached catalog costs untouched, and no discovery fetch at registration, lifecycle handlers, direct subcommands, or `refreshModels`)
+- live provider discovery and the interactive picker (slashed canonical-ID URL segment encoding, registry/env/no-key auth, defensive parse of `supportsProviderSelection`/`defaultPrice`/`providers[]`/`features.promptCaching`/per-1k pricing, numeric price parsing, absent/null/non-array `providers` as `[]`, malformed availability/selection flags failing closed, row formatting with `maxOutputTokens` only below the catalog cap, unavailable-row exclusion, pin/Auto/Sort…/Caching… selection with persistence + badge refresh + PAYG/global-caching notices, fixed-route models including payloads without a providers array, non-UI/non-`nano-gpt`/missing-select fallbacks, HTTP/throw/malformed-JSON/bad-shape/timeout absorption, cached catalog costs untouched, and no discovery fetch at registration, lifecycle handlers, direct subcommands, or `refreshModels`)
 
 ## Requirements
 
