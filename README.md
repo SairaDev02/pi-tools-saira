@@ -12,7 +12,7 @@ The five tools cover three everyday jobs in Pi:
 
 - **Choosing a model.** [`pi-nano-gpt-provider`](./pi-nano-gpt-provider) adds an extra provider (nanoGPT) without slowing Pi's startup.
 - **Closing the review loop.** [`pi-review-debt`](./pi-review-debt) records code-review findings as durable per-repo debt and flags them when the code changes; [`pi-verify-gate`](./pi-verify-gate) runs the project's own check on the working tree, so you know it passes before claiming the fix works; [`pi-ci-status`](./pi-ci-status) is what the agent checks before claiming a fix is done.
-- **Staying aware, at zero token cost.** [`pi-ci-status`](./pi-ci-status) and [`pi-deepseek-hours`](./pi-deepseek-hours) render footer indicators directly in the UI and make no LLM calls.
+- **Staying aware, at zero token cost.** [`pi-ci-status`](./pi-ci-status), [`pi-deepseek-hours`](./pi-deepseek-hours), and the routing badge in [`pi-nano-gpt-provider`](./pi-nano-gpt-provider) render footer indicators directly in the UI and make no LLM calls.
 
 Everything is deliberately small and auditable. Pick one package and read on — each ships its own README with full usage, behavior notes, and env-var reference.
 
@@ -20,7 +20,7 @@ Everything is deliberately small and auditable. Pick one package and read on —
 
 | Package | What it does | Requires |
 |---------|--------------|----------|
-| [`pi-nano-gpt-provider`](./pi-nano-gpt-provider) | Registers the **nanoGPT** provider — lazy discovery of the detailed model catalog (`?detailed=true`: context windows, output caps, vision/reasoning flags, at-cost pricing), persisted snapshot usable offline, no startup blocking. Auth via `/login` or `NANOGPT_API_KEY`. | API key for nano-gpt.com |
+| [`pi-nano-gpt-provider`](./pi-nano-gpt-provider) | Registers the **nanoGPT** provider — lazy discovery of the detailed model catalog (`?detailed=true`: context windows, output caps, vision/reasoning flags, at-cost pricing), persisted snapshot usable offline, no startup blocking. Auth via `/login` or `NANOGPT_API_KEY`. Adds `/nano-gpt` for per-model upstream provider pins, `provider.sort`, and prompt-cache routing (on-demand live provider discovery in an interactive picker, offline `use`/`sort`/`caching`/`status`/`clear` subcommands, zero-token footer badge). | API key for nano-gpt.com |
 | [`pi-review-debt`](./pi-review-debt) | **Review-debt tracker** — records review findings as durable per-repo debt, auto-flags likely-fixed findings via git blob change detection, surfaces open debt to the model and user. | `git` |
 | [`pi-verify-gate`](./pi-verify-gate) | **Local verify gate** — runs the project's own check (`package.json` script, `cargo test`, `go test`, `pytest`, `make check`) on `agent_settled`, but only when the working tree actually changed; zero-token footer badge, `verify_status` tool, edge-triggered one-liner. Zero LLM calls. | `git` |
 | [`pi-ci-status`](./pi-ci-status) | **CI status** — zero-token footer badge, on-demand `ci_status` tool, edge-triggered one-line context injection on CI state changes. Zero LLM calls. | `gh` (authenticated), `git` |
@@ -65,6 +65,8 @@ Extensions in that directory hot-reload, and source installs can be updated with
 ```bash
 # nano-gpt: authenticate once
 /login nano-gpt                    # or: export NANOGPT_API_KEY=...
+# nano-gpt: optionally pick an upstream provider / sort / caching
+/nano-gpt                          # interactive picker (on-demand provider discovery)
 
 # ci-status: GitHub CLI, once
 gh auth login
@@ -82,7 +84,7 @@ gh auth login
 
 Each package's `src/` file is the entire extension — no build step. The package pins development dependencies, provides `npm test` and `npm run typecheck`, and runs both from `prepublishOnly`. The tests use plain Node (`--experimental-strip-types`, Node ≥22.19) with local shims/temp repos and no network calls — see each package README for details:
 
-- `pi-nano-gpt-provider`: **66 assertions** — detailed catalog mapping (vision/reasoning, chat discriminator, context/output limits, per-1k→per-million cache pricing), snapshot persistence/restore, sort selection, and every refresh failure path, all against a stubbed `fetch` with no network.
+- `pi-nano-gpt-provider`: **353 assertions** — detailed catalog mapping (vision/reasoning, chat discriminator, context/output limits, per-1k→per-million cache pricing), snapshot persistence/restore, sort selection, every refresh failure path, `/nano-gpt` routing config and command spine, `provider.sort` and prompt-cache routing, the zero-token footer badge, and live provider discovery with the interactive picker (full canonical model-ID `%2F` URL encoding, registry/env/no-key auth, defensive payload parsing including live `Per1kTokens` `defaultPrice`/`pricing`/nested `effectivePricing.effective_price` and `list_price` without double-scaling, `features.promptCaching`/`supportsPromptCaching`, numeric prices and missing provider lists, picker title and row per-1M price formatting, row formatting, unavailable-row exclusion, pin/Auto/Sort…/Caching… selections with persistence + badge refresh + PAYG/caching notices, fixed-route models, non-UI/non-`nano-gpt` fallbacks, HTTP/throw/malformed-JSON/timeout absorption, cached catalog costs untouched, and no discovery fetch at registration, lifecycle handlers, or `refreshModels`) — all against a stubbed `fetch`, no network.
 - `pi-ci-status`: **78 assertions across 5 runs** — main behavior, `gh`-missing, unauthenticated, gate-recovery, and extension-registration wiring, all against a fake `gh` shim with no network.
 - `pi-deepseek-hours`: **114 assertions across 2 runs** — schedule parsing, weekday/weekend/offset transitions, formatting, Flash rate card, mode persistence, and extension-registration wiring (including the deprecated `full` alias and its persisted-load path).
 - `pi-review-debt`: **41 assertions across 2 runs** — the record → detect → resolve loop on a real temp git repo, plus extension-registration wiring.
